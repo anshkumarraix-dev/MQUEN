@@ -10,6 +10,9 @@ import {
   EvalPrediction,
   EvalReport
 } from './core/metrics';
+import { TactileButton } from './components/TactileButton';
+import { ToastBanner, ToastItem } from './components/ToastBanner';
+import { IconCopy, IconDownload, IconPlay } from './components/Icons';
 
 // Import raw CSV string from eval/comments.csv using Vite raw loader
 import rawCsv from '../eval/comments.csv?raw';
@@ -22,10 +25,24 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
   const [mode, setMode] = useState<InferenceMode>(InferenceMode.PREFER_ON_DEVICE);
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
-  const [progress, setProgress] = useState<{ current: number; total: number; lastItem?: string }>({ current: 0, total: 0 });
+  const [progress, setProgress] = useState<{ current: number; total: number; lastItem?: string }>({
+    current: 0,
+    total: 0
+  });
   const [report, setReport] = useState<EvalReport | null>(null);
   const [markdownOutput, setMarkdownOutput] = useState<string | null>(null);
   const [errorLog, setErrorLog] = useState<string[]>([]);
+  const [toast, setToast] = useState<ToastItem | null>(null);
+
+  const showToast = (tone: ToastItem['tone'], message: string) => {
+    setToast({ id: `${Date.now()}-${Math.random()}`, tone, message });
+  };
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   // Parse CSV dataset and rules on mount
   useEffect(() => {
@@ -108,13 +125,17 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
       date: new Date().toISOString().split('T')[0],
       commit: 'release-a-p4',
       chromeVersion: navigator.userAgent.includes('Chrome') ? '158' : 'Unknown',
-      model: mode === InferenceMode.ONLY_IN_CLOUD ? 'gemini-3.5-flash-lite (Cloud)' : 'Gemma 4 (Local CPU / Built-in AI)',
+      model:
+        mode === InferenceMode.ONLY_IN_CLOUD
+          ? 'gemini-3.5-flash-lite (Cloud)'
+          : 'Gemma 4 (Local CPU / Built-in AI)',
       mode,
       split: selectedSplit
     });
 
     setMarkdownOutput(generatedMd);
     setIsRunning(false);
+    showToast('success', `Benchmark finished for ${total} comments.`);
   };
 
   const handleDownloadResults = () => {
@@ -126,50 +147,52 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
     link.download = 'RESULTS.md';
     link.click();
     URL.revokeObjectURL(url);
+    showToast('success', 'Downloaded RESULTS.md.');
   };
 
-  const handleCopyResults = () => {
+  const handleCopyResults = async () => {
     if (!markdownOutput) return;
-    navigator.clipboard.writeText(markdownOutput);
-    alert('RESULTS.md copied to clipboard!');
+    try {
+      await navigator.clipboard.writeText(markdownOutput);
+      showToast('success', 'RESULTS.md copied to clipboard.');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Clipboard access denied.';
+      showToast('error', `Copy failed: ${msg}`);
+    }
   };
+
+  const progressPercent =
+    progress.total > 0 ? Math.min(100, Math.round((progress.current / progress.total) * 100)) : 0;
 
   return (
-    <div style={{ maxWidth: '960px', margin: '30px auto', padding: '0 20px', fontFamily: 'system-ui, sans-serif' }}>
-      <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', borderBottom: '1px solid #334155', paddingBottom: '16px' }}>
+    <section className="eval-shell" aria-labelledby="eval-page-title">
+      <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
+
+      <div className="app-header">
         <div>
-          <h1 style={{ margin: '0 0 6px 0', fontSize: '26px', color: '#38bdf8' }}>
+          <h1 id="eval-page-title" className="app-title">
             In-Browser Evaluation Benchmark (/eval)
           </h1>
-          <p style={{ margin: 0, color: '#94a3b8', fontSize: '14px' }}>
+          <p className="app-subtitle">
             Desktop Chrome benchmark evaluating hybrid moderation against <code>eval/comments.csv</code>.
           </p>
         </div>
-        <button
-          onClick={onBackToQueue}
-          style={{
-            backgroundColor: '#334155',
-            color: '#cbd5e1',
-            border: 'none',
-            padding: '8px 16px',
-            borderRadius: '6px',
-            cursor: 'pointer',
-            fontSize: '13px',
-            fontWeight: 600
-          }}
-        >
+        <TactileButton variant="secondary" onClick={onBackToQueue}>
           ← Back to Queue
-        </button>
-      </header>
+        </TactileButton>
+      </div>
 
       {/* Benchmark Configuration Bar */}
-      <div style={{ backgroundColor: '#1e293b', padding: '16px', borderRadius: '8px', border: '1px solid #334155', marginBottom: '24px', display: 'flex', gap: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <div>
-          <label style={{ display: 'block', fontSize: '12px', color: '#94a3b8', marginBottom: '4px' }}>Dataset Split:</label>
+      <div className="eval-config-bar">
+        <div className="eval-config-field">
+          <label htmlFor="eval-split-select" className="field-label">
+            Dataset Split:
+          </label>
           <select
+            id="eval-split-select"
+            className="control-select"
             value={selectedSplit}
             onChange={(e) => setSelectedSplit(e.target.value as 'tune' | 'test' | 'all')}
-            style={{ backgroundColor: '#0f172a', color: '#f8fafc', border: '1px solid #475569', padding: '6px 12px', borderRadius: '6px', fontSize: '13px' }}
           >
             <option value="test">Test Split (Held-out Benchmark: 30 comments)</option>
             <option value="tune">Tune Split (Calibration: 30 comments)</option>
@@ -177,12 +200,15 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
           </select>
         </div>
 
-        <div>
-          <label style={{ display: 'block', fontSize: '12px', color: '#94a3b8', marginBottom: '4px' }}>Inference Mode:</label>
+        <div className="eval-config-field">
+          <label htmlFor="eval-mode-select" className="field-label">
+            Inference Mode:
+          </label>
           <select
+            id="eval-mode-select"
+            className="control-select"
             value={mode}
             onChange={(e) => setMode(e.target.value as InferenceMode)}
-            style={{ backgroundColor: '#0f172a', color: '#f8fafc', border: '1px solid #475569', padding: '6px 12px', borderRadius: '6px', fontSize: '13px' }}
           >
             <option value={InferenceMode.PREFER_ON_DEVICE}>PREFER_ON_DEVICE (Hybrid Gemma + Cloud)</option>
             <option value={InferenceMode.ONLY_ON_DEVICE}>ONLY_ON_DEVICE (Local CPU Gemma)</option>
@@ -190,43 +216,49 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
           </select>
         </div>
 
-        <div style={{ alignSelf: 'flex-end' }}>
-          <button
-            onClick={runBenchmark}
-            disabled={isRunning || filteredItems.length === 0}
-            style={{
-              backgroundColor: '#059669',
-              color: '#fff',
-              border: 'none',
-              padding: '8px 20px',
-              borderRadius: '6px',
-              cursor: isRunning ? 'not-allowed' : 'pointer',
-              fontWeight: 600,
-              fontSize: '14px'
-            }}
-          >
-            {isRunning ? `Running (${progress.current}/${progress.total})...` : '▶ Run Benchmark'}
-          </button>
-        </div>
+        <TactileButton
+          variant="success"
+          onClick={runBenchmark}
+          disabled={isRunning || filteredItems.length === 0}
+        >
+          {!isRunning && <IconPlay size={15} />}
+          <span>{isRunning ? `Running (${progress.current}/${progress.total})...` : 'Run Benchmark'}</span>
+        </TactileButton>
       </div>
 
       {/* Progress Indicator */}
       {isRunning && (
-        <div style={{ backgroundColor: '#1e293b', padding: '16px', borderRadius: '8px', border: '1px solid #0284c7', marginBottom: '24px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}>
-            <span>Evaluating {progress.current} of {progress.total} comments in desktop Chrome...</span>
-            <span style={{ color: '#38bdf8' }}>{Math.round((progress.current / progress.total) * 100)}%</span>
+        <div
+          className="queue-status-card"
+          style={{ borderColor: '#38bdf8' }}
+          role="region"
+          aria-label="Evaluation Progress"
+        >
+          <div className="queue-status-header" aria-live="polite" aria-atomic="true">
+            <span>
+              Evaluating {progress.current} of {progress.total} comments in desktop Chrome...
+            </span>
+            <span style={{ color: '#38bdf8', fontWeight: 700 }}>{progressPercent}%</span>
           </div>
-          <div style={{ width: '100%', height: '8px', backgroundColor: '#0f172a', borderRadius: '4px', overflow: 'hidden' }}>
-            <div style={{ width: `${(progress.current / progress.total) * 100}%`, height: '100%', backgroundColor: '#38bdf8', transition: 'width 0.2s' }} />
+          <div
+            className="progress-track"
+            role="progressbar"
+            aria-label="Evaluation benchmark progress"
+            aria-valuenow={progressPercent}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <div className="progress-fill" style={{ width: `${progressPercent}%` }} />
           </div>
-          {progress.lastItem && <div style={{ marginTop: '8px', fontSize: '12px', color: '#94a3b8' }}>{progress.lastItem}</div>}
+          {progress.lastItem && (
+            <div style={{ fontSize: '12px', color: '#94a3b8' }}>{progress.lastItem}</div>
+          )}
         </div>
       )}
 
       {/* Error Log */}
       {errorLog.length > 0 && (
-        <div style={{ backgroundColor: '#450a0a', border: '1px solid #ef4444', padding: '14px', borderRadius: '8px', marginBottom: '24px', color: '#fecaca', fontSize: '13px' }}>
+        <div className="alert-banner" role="alert">
           <strong>Errors during evaluation:</strong>
           <ul style={{ margin: '6px 0 0 0', paddingLeft: '20px' }}>
             {errorLog.map((err, i) => (
@@ -239,90 +271,84 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
       {/* Report Summary Cards */}
       {report && (
         <div style={{ marginBottom: '30px' }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '14px', marginBottom: '20px' }}>
-            <div style={{ backgroundColor: '#1e293b', padding: '14px', borderRadius: '6px', border: '1px solid #334155' }}>
-              <div style={{ fontSize: '12px', color: '#94a3b8', textTransform: 'uppercase' }}>Accuracy (95% Wilson)</div>
-              <div style={{ fontSize: '20px', fontWeight: 700, color: '#10b981', marginTop: '4px' }}>
+          <div className="eval-summary-grid">
+            <div className="eval-stat-card">
+              <div style={{ fontSize: '12px', color: '#94a3b8', textTransform: 'uppercase' }}>
+                Accuracy (95% Wilson)
+              </div>
+              <div style={{ fontSize: '20px', fontWeight: 700, color: '#34d399', marginTop: '4px' }}>
                 {report.accuracyInterval.formatted}
               </div>
-              <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
-                {report.correctCount} / {report.sampleSize} correct (Target: $\ge 24/30$)
+              <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
+                {report.correctCount} / {report.sampleSize} correct (Target: &gt;= 24/30)
               </div>
             </div>
 
-            <div style={{ backgroundColor: '#1e293b', padding: '14px', borderRadius: '6px', border: '1px solid #334155' }}>
-              <div style={{ fontSize: '12px', color: '#94a3b8', textTransform: 'uppercase' }}>Median Latency</div>
+            <div className="eval-stat-card">
+              <div style={{ fontSize: '12px', color: '#94a3b8', textTransform: 'uppercase' }}>
+                Median Latency
+              </div>
               <div style={{ fontSize: '20px', fontWeight: 700, color: '#38bdf8', marginTop: '4px' }}>
                 {(report.medianLatencyMs / 1000).toFixed(2)} s
               </div>
-              <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
-                Target: $\le 10.0$ s (p95: {(report.p95LatencyMs / 1000).toFixed(2)}s)
+              <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
+                Target: &lt;= 10.0 s (p95: {(report.p95LatencyMs / 1000).toFixed(2)}s)
               </div>
             </div>
 
-            <div style={{ backgroundColor: '#1e293b', padding: '14px', borderRadius: '6px', border: '1px solid #334155' }}>
-              <div style={{ fontSize: '12px', color: '#94a3b8', textTransform: 'uppercase' }}>Local Share</div>
-              <div style={{ fontSize: '20px', fontWeight: 700, color: '#f59e0b', marginTop: '4px' }}>
+            <div className="eval-stat-card">
+              <div style={{ fontSize: '12px', color: '#94a3b8', textTransform: 'uppercase' }}>
+                Local Share
+              </div>
+              <div style={{ fontSize: '20px', fontWeight: 700, color: '#fbbf24', marginTop: '4px' }}>
                 {report.localSharePercent}%
               </div>
-              <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+              <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
                 {report.onDeviceCount} device / {report.inCloudCount} cloud
               </div>
             </div>
 
-            <div style={{ backgroundColor: '#1e293b', padding: '14px', borderRadius: '6px', border: '1px solid #334155' }}>
-              <div style={{ fontSize: '12px', color: '#94a3b8', textTransform: 'uppercase' }}>Harmless Wrongly Flagged</div>
-              <div style={{ fontSize: '20px', fontWeight: 700, color: report.harmlessWronglyFlagged === 0 ? '#10b981' : '#f87171', marginTop: '4px' }}>
+            <div className="eval-stat-card">
+              <div style={{ fontSize: '12px', color: '#94a3b8', textTransform: 'uppercase' }}>
+                Harmless Wrongly Flagged
+              </div>
+              <div
+                style={{
+                  fontSize: '20px',
+                  fontWeight: 700,
+                  color: report.harmlessWronglyFlagged === 0 ? '#34d399' : '#f87171',
+                  marginTop: '4px'
+                }}
+              >
                 {report.harmlessWronglyFlagged}
               </div>
-              <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+              <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px' }}>
                 False positive violations on benign text
               </div>
             </div>
           </div>
 
           {/* Action Buttons to Export RESULTS.md */}
-          <div style={{ display: 'flex', gap: '10px', marginBottom: '24px' }}>
-            <button
-              onClick={handleDownloadResults}
-              style={{
-                backgroundColor: '#2563eb',
-                color: '#fff',
-                border: 'none',
-                padding: '10px 18px',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                fontWeight: 600,
-                fontSize: '13px'
-              }}
-            >
-              📥 Download RESULTS.md
-            </button>
-            <button
-              onClick={handleCopyResults}
-              style={{
-                backgroundColor: '#334155',
-                color: '#cbd5e1',
-                border: '1px solid #475569',
-                padding: '10px 18px',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                fontSize: '13px'
-              }}
-            >
-              📋 Copy Markdown to Clipboard
-            </button>
+          <div className="eval-export-actions">
+            <TactileButton variant="primary" onClick={handleDownloadResults}>
+              <IconDownload size={16} />
+              <span>Download RESULTS.md</span>
+            </TactileButton>
+            <TactileButton variant="secondary" onClick={handleCopyResults}>
+              <IconCopy size={16} />
+              <span>Copy Markdown to Clipboard</span>
+            </TactileButton>
           </div>
 
           {/* Markdown Preview */}
-          <div style={{ backgroundColor: '#0f172a', padding: '20px', borderRadius: '8px', border: '1px solid #334155', overflowX: 'auto' }}>
-            <h3 style={{ margin: '0 0 12px 0', fontSize: '16px', color: '#94a3b8' }}>Generated RESULTS.md Preview</h3>
-            <pre style={{ margin: 0, fontSize: '12px', color: '#cbd5e1', whiteSpace: 'pre-wrap', lineHeight: '1.5' }}>
-              {markdownOutput}
-            </pre>
+          <div className="eval-preview-box">
+            <h2 style={{ margin: '0 0 12px 0', fontSize: '16px', color: '#e2e8f0' }}>
+              Generated RESULTS.md Preview
+            </h2>
+            <pre className="eval-preview-pre">{markdownOutput}</pre>
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 };

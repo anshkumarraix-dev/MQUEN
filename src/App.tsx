@@ -13,6 +13,49 @@ import { getAllComments, saveComment, saveComments, clearAllComments } from './s
 import { exportCommentsToCsv, parseCommentsCsv } from './core/csv';
 import { APP_ERRORS, mapErrorToAppError, AppErrorCode } from './core/errors';
 import { EvalPage } from './EvalPage';
+import { TactileButton } from './components/TactileButton';
+import { AccessibleModal } from './components/AccessibleModal';
+import { ToastBanner, ToastItem } from './components/ToastBanner';
+import {
+  IconAlert,
+  IconBenchmark,
+  IconCheck,
+  IconChevron,
+  IconClock,
+  IconClose,
+  IconCloud,
+  IconCpu,
+  IconDownload,
+  IconInfo,
+  IconKeyboard,
+  IconLightbulb,
+  IconLock,
+  IconMessage,
+  IconPause,
+  IconPlay,
+  IconRules,
+  IconSearch
+} from './components/Icons';
+
+export type QueueFilter = 'all' | 'needs_review' | 'flagged' | 'approved' | 'removed';
+
+function isFlaggedComment(comment: Comment): boolean {
+  return (
+    (comment.modelLabel === 'spam' ||
+      comment.modelLabel === 'insult' ||
+      comment.modelLabel === 'rule_break') &&
+    comment.status !== 'approved' &&
+    comment.status !== 'removed'
+  );
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest('[contenteditable="true"]'));
+}
 
 export function App() {
   const [currentView, setCurrentView] = useState<'queue' | 'eval'>('queue');
@@ -30,7 +73,17 @@ export function App() {
   // Moderator Community Rules State
   const [rules, setRules] = useState<string[]>(() => {
     const saved = localStorage.getItem('mquen_rules');
-    return saved ? JSON.parse(saved) : ['No cryptocurrency, forex or get-rich-quick promotions'];
+    if (!saved) {
+      return ['No cryptocurrency, forex or get-rich-quick promotions'];
+    }
+    try {
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === 'string')
+        : [];
+    } catch {
+      return [];
+    }
   });
   const [rulesVersion, setRulesVersion] = useState<number>(() => {
     return Number(localStorage.getItem('mquen_rules_version') || '1');
@@ -47,19 +100,60 @@ export function App() {
   const [isPaused, setIsPaused] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Add/Paste & Import Modal State
+  // Modals & Non-blocking Toast State
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [pastedText, setPastedText] = useState('');
+  const [toast, setToast] = useState<ToastItem | null>(null);
 
-  // Per-card explanation loading state
+  // Queue Filtering, Search, Batch Triage & Keyboard Focus State
+  const [statusFilter, setStatusFilter] = useState<QueueFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [focusedCommentId, setFocusedCommentId] = useState<string | null>(null);
+  const [recentDecisionId, setRecentDecisionId] = useState<string | null>(null);
+
+  // Per-card loading state
   const [explainingIds, setExplainingIds] = useState<Record<string, boolean>>({});
   const [checkingCloudIds, setCheckingCloudIds] = useState<Record<string, boolean>>({});
 
   const queueRef = useRef<ModerationQueue | null>(null);
   const rulesRef = useRef<string[]>(rules);
   rulesRef.current = rules;
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const decisionTimerRef = useRef<number | null>(null);
 
   const hasLocalSupport = hasLocalLanguageModelSupport();
+
+  const showToast = (tone: ToastItem['tone'], message: string) => {
+    setToast({ id: `${Date.now()}-${Math.random()}`, tone, message });
+  };
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    return () => {
+      if (decisionTimerRef.current !== null) {
+        window.clearTimeout(decisionTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashDecisionCard = (id: string) => {
+    setRecentDecisionId(id);
+    if (decisionTimerRef.current !== null) {
+      window.clearTimeout(decisionTimerRef.current);
+    }
+    decisionTimerRef.current = window.setTimeout(() => {
+      setRecentDecisionId(null);
+      decisionTimerRef.current = null;
+    }, 380);
+  };
 
   // Initialize Queue and load from IndexedDB
   useEffect(() => {
@@ -145,6 +239,24 @@ export function App() {
     });
   }, [isOnline, hasConsented, rules, rulesVersion]);
 
+  // Prune stale selected IDs when comments change
+  useEffect(() => {
+    const validIds = new Set(comments.map((c) => c.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [comments]);
+
   // Handle device initialization
   const handleInitDevice = async () => {
     setIsInitializingDevice(true);
@@ -156,6 +268,7 @@ export function App() {
         setDeviceDownloadProgress(Math.round(progress * 100));
       });
       setIsDeviceReady(true);
+      showToast('success', 'On-device Gemma 4 model initialized.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(`Device initialization failed: ${msg}`);
@@ -194,6 +307,7 @@ export function App() {
     queueRef.current?.addComments(newComments);
     setPastedText('');
     setShowAddModal(false);
+    showToast('success', `Added ${newComments.length} comment(s) to queue.`);
   };
 
   // File Import (.txt or .csv)
@@ -216,7 +330,8 @@ export function App() {
     }
 
     if (importedTexts.length === 0) {
-      alert('No valid comments found in file.');
+      showToast('warning', 'No valid comments found in file.');
+      e.target.value = '';
       return;
     }
 
@@ -233,12 +348,13 @@ export function App() {
     queueRef.current?.addComments(newComments);
     setShowAddModal(false);
     e.target.value = '';
+    showToast('success', `Imported ${newComments.length} comment(s) from ${file.name}.`);
   };
 
   // Export CSV Safe against Formula Injection
   const handleExportCsv = () => {
     if (comments.length === 0) {
-      alert('Queue is empty. Nothing to export.');
+      showToast('warning', 'Queue is empty. Nothing to export.');
       return;
     }
 
@@ -252,6 +368,7 @@ export function App() {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    showToast('success', `Exported ${comments.length} comment(s) to CSV.`);
   };
 
   const handleTogglePause = () => {
@@ -269,23 +386,61 @@ export function App() {
     queueRef.current?.retryFailed();
   };
 
-  const handleClearAll = async () => {
-    if (!window.confirm('Clear all comments from IndexedDB?')) return;
+  const handleConfirmClearAll = async () => {
     await clearAllComments();
     queueRef.current?.clearAll();
     setComments([]);
+    setSelectedIds(new Set());
+    setFocusedCommentId(null);
+    setShowClearConfirm(false);
+    showToast('info', 'Cleared all comments from local IndexedDB.');
   };
 
   const handleApprove = (id: string) => {
     queueRef.current?.makeHumanDecision(id, 'approved');
+    flashDecisionCard(id);
   };
 
   const handleRemove = (id: string) => {
     queueRef.current?.makeHumanDecision(id, 'removed');
+    flashDecisionCard(id);
   };
 
   const handleRelabel = (id: string, newLabel: Label) => {
     queueRef.current?.relabelHumanDecision(id, newLabel);
+    flashDecisionCard(id);
+  };
+
+  const toggleSelectComment = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleBatchApprove = () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    for (const id of ids) {
+      queueRef.current?.makeHumanDecision(id, 'approved');
+    }
+    setSelectedIds(new Set());
+    showToast('success', `Approved ${ids.length} selected comment(s).`);
+  };
+
+  const handleBatchRemove = () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    for (const id of ids) {
+      queueRef.current?.makeHumanDecision(id, 'removed');
+    }
+    setSelectedIds(new Set());
+    showToast('info', `Removed ${ids.length} selected comment(s) in this app only.`);
   };
 
   // Rules management
@@ -340,7 +495,7 @@ export function App() {
       setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      alert(`Explanation failed: ${msg}`);
+      showToast('error', `Explanation failed: ${msg}`);
     } finally {
       setExplainingIds((prev) => ({ ...prev, [comment.id]: false }));
     }
@@ -350,6 +505,11 @@ export function App() {
   const handleCheckInCloud = async (comment: Comment) => {
     if (!hasConsented) {
       setShowConsentModal(true);
+      return;
+    }
+
+    if (!isOnline) {
+      showToast('warning', 'Browser is offline. Cloud checks pause until connectivity returns.');
       return;
     }
 
@@ -368,7 +528,7 @@ export function App() {
       setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      alert(`Cloud verification failed: ${msg}`);
+      showToast('error', `Cloud verification failed: ${msg}`);
     } finally {
       setCheckingCloudIds((prev) => ({ ...prev, [comment.id]: false }));
     }
@@ -384,12 +544,18 @@ export function App() {
     const approved = comments.filter((c) => c.status === 'approved').length;
     const removed = comments.filter((c) => c.status === 'removed').length;
     const failed = comments.filter((c) => c.status === 'failed').length;
+    const flagged = comments.filter(isFlaggedComment).length;
 
     const completed = approved + removed + needsReview + failed;
     const progressPercent = total > 0 ? Math.round((completed / total) * 100) : 0;
 
-    const latencies = comments.map((c) => c.latencyMs).filter((l): l is number => l !== undefined && l > 0);
-    const avgLatency = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 8000;
+    const latencies = comments
+      .map((c) => c.latencyMs)
+      .filter((l): l is number => l !== undefined && l > 0);
+    const avgLatency =
+      latencies.length > 0
+        ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
+        : 8000;
     const etaSeconds = Math.round((queued * avgLatency) / 1000);
 
     return {
@@ -401,6 +567,7 @@ export function App() {
       approved,
       removed,
       failed,
+      flagged,
       completed,
       progressPercent,
       avgLatency,
@@ -412,123 +579,249 @@ export function App() {
   const sortedComments = useMemo(() => {
     const priority = (c: Comment): number => {
       if (c.status === 'approved' || c.status === 'removed') return 4;
-      if (c.modelLabel === 'spam' || c.modelLabel === 'insult' || c.modelLabel === 'rule_break') return 1;
-      if (c.status === 'needs_review' || c.modelLabel === 'unsure' || c.modelLabel === 'invalid') return 2;
+      if (c.modelLabel === 'spam' || c.modelLabel === 'insult' || c.modelLabel === 'rule_break') {
+        return 1;
+      }
+      if (c.status === 'needs_review' || c.modelLabel === 'unsure' || c.modelLabel === 'invalid') {
+        return 2;
+      }
       if (c.modelLabel === 'ok') return 3;
-      return 2; // running, queued
+      return 2;
     };
 
     return [...comments].sort((a, b) => priority(a) - priority(b));
   }, [comments]);
 
+  const filteredComments = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return sortedComments.filter((comment) => {
+      if (statusFilter === 'needs_review' && comment.status !== 'needs_review') return false;
+      if (statusFilter === 'flagged' && !isFlaggedComment(comment)) return false;
+      if (statusFilter === 'approved' && comment.status !== 'approved') return false;
+      if (statusFilter === 'removed' && comment.status !== 'removed') return false;
+
+      if (!query) return true;
+      return (
+        comment.text.toLowerCase().includes(query) ||
+        comment.id.toLowerCase().includes(query) ||
+        (comment.modelLabel && comment.modelLabel.toLowerCase().includes(query)) ||
+        (comment.humanLabel && comment.humanLabel.toLowerCase().includes(query))
+      );
+    });
+  }, [sortedComments, statusFilter, searchQuery]);
+
+  const resetFilters = () => {
+    setStatusFilter('all');
+    setSearchQuery('');
+  };
+
+  // Keyboard Triage Shortcuts (j / k / a / r / e / ?)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (currentView !== 'queue') return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (showAddModal || showConsentModal || showClearConfirm || showShortcutsModal) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShowShortcutsModal((prev) => !prev);
+        return;
+      }
+
+      if (filteredComments.length === 0) return;
+
+      const currentIdx = focusedCommentId
+        ? filteredComments.findIndex((c) => c.id === focusedCommentId)
+        : -1;
+
+      const reduced =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (e.key === 'j') {
+        e.preventDefault();
+        const nextIdx = currentIdx < filteredComments.length - 1 ? currentIdx + 1 : 0;
+        const nextId = filteredComments[nextIdx].id;
+        setFocusedCommentId(nextId);
+        cardRefs.current[nextId]?.scrollIntoView({
+          block: 'nearest',
+          behavior: reduced ? 'auto' : 'smooth'
+        });
+        return;
+      }
+
+      if (e.key === 'k') {
+        e.preventDefault();
+        const prevIdx = currentIdx > 0 ? currentIdx - 1 : filteredComments.length - 1;
+        const prevId = filteredComments[prevIdx].id;
+        setFocusedCommentId(prevId);
+        cardRefs.current[prevId]?.scrollIntoView({
+          block: 'nearest',
+          behavior: reduced ? 'auto' : 'smooth'
+        });
+        return;
+      }
+
+      if (currentIdx === -1) return;
+      const focusedComment = filteredComments[currentIdx];
+
+      if (e.key === 'a') {
+        e.preventDefault();
+        if (focusedComment.status !== 'approved') {
+          handleApprove(focusedComment.id);
+        }
+        return;
+      }
+
+      if (e.key === 'r') {
+        e.preventDefault();
+        if (focusedComment.status !== 'removed') {
+          handleRemove(focusedComment.id);
+        }
+        return;
+      }
+
+      if (e.key === 'e') {
+        e.preventDefault();
+        if (focusedComment.modelLabel && !explainingIds[focusedComment.id]) {
+          handleExplain(focusedComment);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    currentView,
+    showAddModal,
+    showConsentModal,
+    showClearConfirm,
+    showShortcutsModal,
+    filteredComments,
+    focusedCommentId,
+    explainingIds
+  ]);
+
   const getStatusBadge = (status: Status) => {
     switch (status) {
       case 'queued':
-        return <span style={{ color: '#94a3b8', fontSize: '12px' }}>⏳ Queued</span>;
+        return (
+          <span className="status-badge status-badge--queued">
+            <IconClock size={14} />
+            <span>Queued</span>
+          </span>
+        );
       case 'running':
-        return <span style={{ color: '#38bdf8', fontSize: '12px' }}>⚙️ Running...</span>;
+        return (
+          <span className="status-badge status-badge--running">
+            <IconCpu size={14} />
+            <span>Running...</span>
+          </span>
+        );
       case 'waiting_network':
-        return <span style={{ color: '#f59e0b', fontSize: '12px' }}>⏸ Waiting Network</span>;
+        return (
+          <span className="status-badge status-badge--waiting_network">
+            <IconPause size={14} />
+            <span>Waiting Network</span>
+          </span>
+        );
       case 'needs_review':
-        return <span style={{ color: '#f97316', fontSize: '12px', fontWeight: 600 }}>⚠️ Needs Review</span>;
+        return (
+          <span className="status-badge status-badge--needs_review">
+            <IconAlert size={14} />
+            <span>Needs Review</span>
+          </span>
+        );
       case 'approved':
-        return <span style={{ color: '#10b981', fontSize: '12px', fontWeight: 600 }}>✓ APPROVED</span>;
+        return <span className="status-badge status-badge--approved">✓ APPROVED</span>;
       case 'removed':
-        return <span style={{ color: '#ef4444', fontSize: '12px', fontWeight: 600 }}>✕ REMOVED</span>;
+        return <span className="status-badge status-badge--removed">✕ REMOVED</span>;
       case 'failed':
-        return <span style={{ color: '#ef4444', fontSize: '12px', fontWeight: 600 }}>⚠️ FAILED</span>;
+        return (
+          <span className="status-badge status-badge--failed">
+            <IconAlert size={14} />
+            <span>FAILED</span>
+          </span>
+        );
     }
   };
 
   const getLabelColor = (label?: string) => {
     switch (label) {
       case 'ok':
-        return '#10b981';
+        return '#34d399';
       case 'spam':
-        return '#ef4444';
+        return '#f87171';
       case 'insult':
-        return '#f43f5e';
+        return '#fb7185';
       case 'rule_break':
-        return '#f59e0b';
+        return '#fbbf24';
       case 'unsure':
-        return '#a855f7';
+        return '#c084fc';
       default:
         return '#94a3b8';
     }
   };
 
+  const filterChips: Array<{ key: QueueFilter; label: string; count: number }> = [
+    { key: 'all', label: 'All', count: stats.total },
+    { key: 'needs_review', label: 'Needs Review', count: stats.needsReview },
+    { key: 'flagged', label: 'Flagged', count: stats.flagged },
+    { key: 'approved', label: 'Approved', count: stats.approved },
+    { key: 'removed', label: 'Removed', count: stats.removed }
+  ];
+
+  const isFiltered = statusFilter !== 'all' || searchQuery.trim().length > 0;
+
   return (
-    <div
-      style={{
-        maxWidth: '1000px',
-        margin: '0 auto',
-        padding: '24px 16px',
-        fontFamily: 'system-ui, -apple-system, sans-serif',
-        color: '#f8fafc',
-        backgroundColor: '#0f172a',
-        minHeight: '100vh'
-      }}
-    >
+    <div className="app-shell">
+      <a href="#main-content" className="skip-link">
+        Skip to main content
+      </a>
+
       {/* Header Bar */}
-      <header
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '16px',
-          borderBottom: '1px solid #334155',
-          paddingBottom: '16px',
-          marginBottom: '20px'
-        }}
-      >
+      <header className="app-header">
         <div>
-          <h1 style={{ margin: '0 0 6px 0', fontSize: '26px', color: '#38bdf8' }}>MQuen Local</h1>
-          <p style={{ margin: 0, color: '#94a3b8', fontSize: '14px' }}>
-            In-browser hybrid comment moderation queue (Release A).
-          </p>
+          {currentView === 'queue' ? (
+            <h1 className="app-title">MQuen Local</h1>
+          ) : (
+            <p className="app-title" style={{ fontWeight: 700 }}>
+              MQuen Local
+            </p>
+          )}
+          <p className="app-subtitle">In-browser hybrid comment moderation queue (Release A).</p>
         </div>
 
-        {/* Status Indicators */}
-        <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', fontSize: '13px' }}>
+        {/* Status Indicators & View Switch */}
+        <div className="header-status-group">
           <span
-            style={{
-              padding: '4px 10px',
-              borderRadius: '9999px',
-              backgroundColor: isOnline ? '#064e3b' : '#450a0a',
-              color: isOnline ? '#6ee7b7' : '#fecaca',
-              fontWeight: 500
-            }}
+            className={`status-pill ${isOnline ? 'status-pill--online' : 'status-pill--offline'}`}
           >
-            ● {isOnline ? 'Online' : 'Offline'}
+            <span aria-hidden="true">●</span>
+            <span>{isOnline ? 'Online' : 'Offline'}</span>
           </span>
 
-          <span
-            style={{
-              padding: '4px 10px',
-              borderRadius: '9999px',
-              backgroundColor: hasConsented ? '#0c4a6e' : '#334155',
-              color: hasConsented ? '#38bdf8' : '#94a3b8',
-              cursor: 'pointer',
-              border: '1px solid',
-              borderColor: hasConsented ? '#0284c7' : '#475569'
-            }}
+          <TactileButton
+            variant={hasConsented ? 'ghost' : 'secondary'}
+            size="sm"
+            className={hasConsented ? 'tactile-btn--consent-granted' : ''}
             onClick={() => setShowConsentModal(true)}
-            title="Click to view and configure cloud consent"
+            title="View and configure cloud consent"
           >
-            Cloud Consent: {hasConsented ? 'Granted ✓' : 'Off (Local Only)'}
-          </span>
+            {hasConsented && <IconCheck size={14} />}
+            <span>Cloud Consent: {hasConsented ? 'Granted' : 'Off (Local Only)'}</span>
+          </TactileButton>
 
           {/* Accurate Gemma Status */}
           <span
-            style={{
-              padding: '4px 10px',
-              borderRadius: '9999px',
-              backgroundColor: !hasLocalSupport ? '#3f1d24' : isDeviceReady ? '#064e3b' : '#1e293b',
-              color: !hasLocalSupport ? '#fda4af' : isDeviceReady ? '#6ee7b7' : '#cbd5e1',
-              border: '1px solid',
-              borderColor: !hasLocalSupport ? '#9f1239' : '#475569'
-            }}
+            className={`status-pill ${
+              !hasLocalSupport
+                ? 'status-pill--gemma-unsupported'
+                : isDeviceReady
+                  ? 'status-pill--gemma-ready'
+                  : 'status-pill--gemma-idle'
+            }`}
             title={
               !hasLocalSupport
                 ? 'Prompt API not detected. Enable chrome://flags/#gemma4-for-built-in-ai in Chrome 158+.'
@@ -541,919 +834,849 @@ export function App() {
           </span>
 
           {hasLocalSupport && !isDeviceReady && (
-            <button
+            <TactileButton
+              variant="primary"
+              size="sm"
               onClick={handleInitDevice}
               disabled={isInitializingDevice}
-              style={{
-                fontSize: '12px',
-                padding: '4px 10px',
-                backgroundColor: '#2563eb',
-                color: '#fff',
-                border: 'none',
-                borderRadius: '6px',
-                cursor: isInitializingDevice ? 'not-allowed' : 'pointer',
-                fontWeight: 600
-              }}
             >
               {isInitializingDevice
                 ? `Loading ${deviceDownloadProgress || 0}%`
                 : 'Init Local Gemma'}
-            </button>
+            </TactileButton>
           )}
 
-          <button
+          {currentView === 'queue' && (
+            <TactileButton
+              variant="secondary"
+              size="sm"
+              onClick={() => setShowShortcutsModal(true)}
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts (?)"
+            >
+              <IconKeyboard size={15} />
+              <span>Shortcuts (?)</span>
+            </TactileButton>
+          )}
+
+          <TactileButton
+            variant={currentView === 'eval' ? 'info' : 'secondary'}
+            size="sm"
             onClick={() => setCurrentView(currentView === 'queue' ? 'eval' : 'queue')}
-            style={{
-              fontSize: '12px',
-              padding: '4px 10px',
-              backgroundColor: currentView === 'eval' ? '#0284c7' : '#334155',
-              color: '#f8fafc',
-              border: '1px solid #475569',
-              borderRadius: '6px',
-              cursor: 'pointer',
-              fontWeight: 500
-            }}
           >
-            {currentView === 'queue' ? '🔬 Eval Benchmark (/eval)' : '← Back to Queue'}
-          </button>
+            {currentView === 'queue' ? (
+              <>
+                <IconBenchmark size={15} />
+                <span>Eval Benchmark (/eval)</span>
+              </>
+            ) : (
+              <span>← Back to Queue</span>
+            )}
+          </TactileButton>
         </div>
       </header>
 
-      {currentView === 'eval' ? (
-        <EvalPage onBackToQueue={() => setCurrentView('queue')} />
-      ) : (
-        <>
-          {/* Synthetic Text Banner */}
-          <div
-            style={{
-              backgroundColor: '#1e293b',
-              borderLeft: '4px solid #f59e0b',
-              padding: '10px 14px',
-              borderRadius: '4px',
-              marginBottom: '20px',
-              fontSize: '13px',
-              color: '#cbd5e1'
-            }}
-          >
-            <strong style={{ color: '#f59e0b' }}>⚠️ Synthetic Comments Only:</strong> In accordance with project guardrails,
-            never ingest real personal data, private user messages, or sensitive PII. A human moderator makes every final decision.
-            <span style={{ display: 'block', marginTop: '4px', color: '#94a3b8', fontSize: '12px' }}>
-              🔒 PII regex masking is applied to cloud payloads (emails, international phones, @handles masked).
-            </span>
-          </div>
+      <main id="main-content" tabIndex={-1}>
+        {currentView === 'eval' ? (
+          <EvalPage onBackToQueue={() => setCurrentView('queue')} />
+        ) : (
+          <>
+            <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
 
-          {/* Rules Update Re-run Offer Banner */}
-          {showRulesOffer && (
-            <div
-              style={{
-                backgroundColor: '#1e1b4b',
-                border: '1px solid #6366f1',
-                padding: '12px 16px',
-                borderRadius: '6px',
-                marginBottom: '20px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '12px'
-              }}
-            >
+            {/* Synthetic Text Banner */}
+            <div className="synthetic-banner">
               <div>
-                <strong style={{ color: '#a5b4fc' }}>Rules updated (v{rulesVersion}):</strong>{' '}
-                <span style={{ color: '#cbd5e1', fontSize: '13px' }}>
-                  Would you like to re-run classification for unreviewed items using the new rules?
+                <strong className="synthetic-banner__title">
+                  <IconAlert size={15} />
+                  <span>Synthetic Comments Only:</span>
+                </strong>{' '}
+                In accordance with project guardrails, never ingest real personal data, private user
+                messages, or sensitive PII. A human moderator makes every final decision.
+              </div>
+              <div className="synthetic-banner__meta">
+                <IconLock size={14} />
+                <span>
+                  PII regex masking is applied to cloud payloads (emails, international phones,
+                  @handles masked).
                 </span>
               </div>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <button
-                  onClick={handleReRunUnreviewed}
-                  style={{
-                    backgroundColor: '#4f46e5',
-                    color: '#fff',
-                    border: 'none',
-                    padding: '6px 14px',
-                    borderRadius: '4px',
-                    cursor: 'pointer',
-                    fontSize: '13px',
-                    fontWeight: 600
-                  }}
-                >
-                  Re-run Unreviewed
-                </button>
-                <button
-                  onClick={() => setShowRulesOffer(false)}
-                  style={{
-                    backgroundColor: 'transparent',
-                    color: '#94a3b8',
-                    border: '1px solid #475569',
-                    padding: '6px 12px',
-                    borderRadius: '4px',
-                    cursor: 'pointer',
-                    fontSize: '13px'
-                  }}
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Collapsible Moderator Rules Panel */}
-          <div
-            style={{
-              backgroundColor: '#1e293b',
-              borderRadius: '8px',
-              border: '1px solid #334155',
-              marginBottom: '20px',
-              overflow: 'hidden'
-            }}
-          >
-            <div
-              onClick={() => setIsRulesPanelOpen(!isRulesPanelOpen)}
-              style={{
-                padding: '14px 18px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                cursor: 'pointer',
-                backgroundColor: '#1e293b'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <span style={{ fontSize: '16px' }}>📜</span>
-                <span style={{ fontWeight: 600, fontSize: '14px', color: '#f8fafc' }}>
-                  Community Rules (v{rulesVersion}) — {rules.length} active (max 5)
-                </span>
-              </div>
-              <span style={{ color: '#94a3b8', fontSize: '13px' }}>{isRulesPanelOpen ? '▲ Hide' : '▼ Manage'}</span>
             </div>
 
-            {isRulesPanelOpen && (
-              <div style={{ padding: '16px 18px', borderTop: '1px solid #334155', backgroundColor: '#0f172a' }}>
-                <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#94a3b8' }}>
-                  Custom rules refine model classification. If violation occurs, comments are suggested as <code>rule_break</code>.
-                  (Max 5 rules, up to 160 characters each).
-                </p>
-
-                <ul style={{ margin: '0 0 16px 0', padding: 0, listStyle: 'none' }}>
-                  {rules.map((rule, idx) => (
-                    <li
-                      key={idx}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        padding: '8px 12px',
-                        backgroundColor: '#1e293b',
-                        borderRadius: '6px',
-                        marginBottom: '8px',
-                        fontSize: '13px'
-                      }}
-                    >
-                      <span>
-                        <strong>Rule {idx + 1}:</strong> {rule}
-                      </span>
-                      <button
-                        onClick={() => handleDeleteRule(idx)}
-                        style={{
-                          backgroundColor: 'transparent',
-                          color: '#ef4444',
-                          border: 'none',
-                          cursor: 'pointer',
-                          fontSize: '12px'
-                        }}
-                      >
-                        ✕ Remove
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-
-                {rules.length < 5 && (
-                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                    <input
-                      type="text"
-                      maxLength={160}
-                      value={newRuleInput}
-                      onChange={(e) => setNewRuleInput(e.target.value)}
-                      placeholder="e.g. No advertising discord or telegram channel links"
-                      style={{
-                        flex: 1,
-                        padding: '8px 12px',
-                        backgroundColor: '#1e293b',
-                        border: '1px solid #475569',
-                        borderRadius: '6px',
-                        color: '#f8fafc',
-                        fontSize: '13px'
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') handleAddRule();
-                      }}
-                    />
-                    <button
-                      onClick={handleAddRule}
-                      disabled={!newRuleInput.trim()}
-                      style={{
-                        backgroundColor: '#2563eb',
-                        color: '#fff',
-                        border: 'none',
-                        padding: '8px 16px',
-                        borderRadius: '6px',
-                        cursor: newRuleInput.trim() ? 'pointer' : 'not-allowed',
-                        fontSize: '13px',
-                        fontWeight: 600
-                      }}
-                    >
-                      + Add Rule
-                    </button>
-                  </div>
-                )}
+            {/* Rules Update Re-run Offer Banner */}
+            {showRulesOffer && (
+              <div className="rules-offer-banner">
+                <div>
+                  <strong style={{ color: '#a5b4fc' }}>Rules updated (v{rulesVersion}):</strong>{' '}
+                  <span style={{ color: '#e2e8f0', fontSize: '13px' }}>
+                    Would you like to re-run classification for unreviewed items using the new
+                    rules?
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <TactileButton variant="indigo" size="sm" onClick={handleReRunUnreviewed}>
+                    Re-run Unreviewed
+                  </TactileButton>
+                  <TactileButton
+                    variant="secondary"
+                    size="sm"
+                    className="tactile-btn--dismiss-indigo"
+                    onClick={() => setShowRulesOffer(false)}
+                  >
+                    Dismiss
+                  </TactileButton>
+                </div>
               </div>
             )}
-          </div>
 
-          {/* Config Error Banner */}
-          {!configStatus.valid && (
-            <div
-              style={{
-                backgroundColor: '#450a0a',
-                border: '1px solid #dc2626',
-                padding: '12px',
-                borderRadius: '6px',
-                marginBottom: '20px',
-                color: '#fecaca',
-                fontSize: '13px'
-              }}
-            >
-              <strong>Configuration Warning:</strong> Missing Firebase credentials ({configStatus.missingKeys.join(', ')}).
-              Cloud calls will fail. Check <code>.env.local</code>.
-            </div>
-          )}
-
-          {errorMessage && (
-            <div
-              style={{
-                backgroundColor: '#450a0a',
-                border: '1px solid #dc2626',
-                padding: '12px',
-                borderRadius: '6px',
-                marginBottom: '20px',
-                color: '#fecaca',
-                fontSize: '13px'
-              }}
-            >
-              {errorMessage}
-            </div>
-          )}
-
-          {/* Action Toolbar */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '20px' }}>
-            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {/* Collapsible Moderator Rules Panel */}
+            <div className="rules-accordion">
               <button
-                onClick={handleLoadSamples}
-                style={{
-                  backgroundColor: '#3b82f6',
-                  color: '#fff',
-                  border: 'none',
-                  padding: '8px 14px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  fontWeight: 600,
-                  fontSize: '13px'
-                }}
+                type="button"
+                className="rules-accordion-trigger"
+                aria-expanded={isRulesPanelOpen}
+                aria-controls="community-rules-panel"
+                onClick={() => setIsRulesPanelOpen((prev) => !prev)}
               >
+                <span className="rules-accordion-title">
+                  <IconRules size={16} />
+                  <span>
+                    Community Rules (v{rulesVersion}): {rules.length} active (max 5)
+                  </span>
+                </span>
+                <span className="rules-accordion-chevron" aria-hidden="true">
+                  <span>{isRulesPanelOpen ? 'Hide' : 'Manage'}</span>
+                  <IconChevron size={16} />
+                </span>
+              </button>
+
+              <div
+                id="community-rules-panel"
+                className={`rules-accordion-body ${isRulesPanelOpen ? 'is-open' : ''}`}
+                aria-hidden={!isRulesPanelOpen}
+              >
+                <div className="rules-accordion-inner">
+                  <div className="rules-accordion-content">
+                    <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#94a3b8' }}>
+                      Custom rules refine model classification. If violation occurs, comments are
+                      suggested as <code>rule_break</code>. (Max 5 rules, up to 160 characters
+                      each).
+                    </p>
+
+                    <ul className="rule-list">
+                      {rules.map((rule, idx) => (
+                        <li key={idx} className="rule-item">
+                          <span className="rule-item__text">
+                            <strong>Rule {idx + 1}:</strong> {rule}
+                          </span>
+                          <TactileButton
+                            variant="ghost"
+                            size="sm"
+                            className="tactile-btn--rule-remove"
+                            onClick={() => handleDeleteRule(idx)}
+                            aria-label={`Delete rule ${idx + 1}: ${rule}`}
+                            disabled={!isRulesPanelOpen}
+                          >
+                            <IconClose size={14} />
+                            <span>Delete Rule</span>
+                          </TactileButton>
+                        </li>
+                      ))}
+                    </ul>
+
+                    {rules.length < 5 && (
+                      <div className="rule-form-row">
+                        <div className="rule-input-group">
+                          <label htmlFor="new-rule-input" className="field-label">
+                            Add custom moderation rule
+                          </label>
+                          <input
+                            id="new-rule-input"
+                            className="control-input"
+                            type="text"
+                            maxLength={160}
+                            value={newRuleInput}
+                            onChange={(e) => setNewRuleInput(e.target.value)}
+                            placeholder="e.g. No advertising discord or telegram channel links"
+                            disabled={!isRulesPanelOpen}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') handleAddRule();
+                            }}
+                          />
+                        </div>
+                        <TactileButton
+                          variant="primary"
+                          onClick={handleAddRule}
+                          disabled={!isRulesPanelOpen || !newRuleInput.trim()}
+                        >
+                          + Add Rule
+                        </TactileButton>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Config Error Banner */}
+            {!configStatus.valid && (
+              <div className="alert-banner" role="alert">
+                <strong>Configuration Warning:</strong> Missing Firebase credentials (
+                {configStatus.missingKeys.join(', ')}). Cloud calls will fail. Check{' '}
+                <code>.env.local</code>.
+              </div>
+            )}
+
+            {errorMessage && (
+              <div className="alert-banner" role="alert">
+                {errorMessage}
+              </div>
+            )}
+
+            {/* Action Toolbar */}
+            <div className="action-toolbar">
+              <TactileButton variant="primary" onClick={handleLoadSamples}>
                 + Load 20 Synthetic Samples
-              </button>
+              </TactileButton>
 
-              <button
-                onClick={() => setShowAddModal(true)}
-                style={{
-                  backgroundColor: '#0284c7',
-                  color: '#fff',
-                  border: 'none',
-                  padding: '8px 14px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  fontWeight: 600,
-                  fontSize: '13px'
-                }}
-              >
+              <TactileButton variant="info" onClick={() => setShowAddModal(true)}>
                 + Add / Import Comments
-              </button>
+              </TactileButton>
 
-              <button
+              <TactileButton
+                variant="success"
                 onClick={handleExportCsv}
-                style={{
-                  backgroundColor: '#059669',
-                  color: '#fff',
-                  border: 'none',
-                  padding: '8px 14px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  fontWeight: 600,
-                  fontSize: '13px'
-                }}
                 title="Exports queue data safely sanitized against CSV formula injection"
               >
-                📥 Export CSV
-              </button>
+                <IconDownload size={15} />
+                <span>Export CSV</span>
+              </TactileButton>
 
-              <button
+              <TactileButton
+                variant={isPaused ? 'success' : 'warning'}
                 onClick={handleTogglePause}
-                style={{
-                  backgroundColor: isPaused ? '#10b981' : '#f59e0b',
-                  color: '#fff',
-                  border: 'none',
-                  padding: '8px 14px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  fontWeight: 600,
-                  fontSize: '13px'
-                }}
               >
-                {isPaused ? '▶ Resume Queue' : '⏸ Pause Queue'}
-              </button>
+                {isPaused ? <IconPlay size={15} /> : <IconPause size={15} />}
+                <span>{isPaused ? 'Resume Queue' : 'Pause Queue'}</span>
+              </TactileButton>
 
               {stats.failed > 0 && (
-                <button
-                  onClick={handleRetryFailed}
-                  style={{
-                    backgroundColor: '#dc2626',
-                    color: '#fff',
-                    border: 'none',
-                    padding: '8px 14px',
-                    borderRadius: '6px',
-                    cursor: 'pointer',
-                    fontWeight: 600,
-                    fontSize: '13px'
-                  }}
-                >
+                <TactileButton variant="danger" onClick={handleRetryFailed}>
                   Retry Failed ({stats.failed})
-                </button>
+                </TactileButton>
               )}
 
-              <button
-                onClick={handleClearAll}
-                style={{
-                  backgroundColor: '#334155',
-                  color: '#94a3b8',
-                  border: 'none',
-                  padding: '8px 14px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  fontSize: '13px'
-                }}
-              >
+              <TactileButton variant="secondary" onClick={() => setShowClearConfirm(true)}>
                 Clear All
-              </button>
+              </TactileButton>
             </div>
-          </div>
 
-          {/* Progress & Metrics Card */}
-          <div
-            role="region"
-            aria-label="Moderation Queue Status"
-            style={{
-              backgroundColor: '#1e293b',
-              padding: '16px',
-              borderRadius: '8px',
-              border: '1px solid #334155',
-              marginBottom: '24px'
-            }}
-          >
+            {/* Progress & Metrics Card */}
             <div
-              aria-live="polite"
-              aria-atomic="true"
-              style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}
+              className="queue-status-card"
+              role="region"
+              aria-label="Moderation Queue Status"
             >
-              <span>
-                Queue Progress: <strong>{stats.completed}</strong> / {stats.total} processed ({stats.progressPercent}%)
-              </span>
-              {stats.queued > 0 && (
-                <span style={{ color: '#38bdf8' }}>
-                  Estimated time remaining: ~{stats.etaSeconds}s (based on ~{(stats.avgLatency / 1000).toFixed(1)}s avg)
+              <div className="queue-status-header" aria-live="polite" aria-atomic="true">
+                <span>
+                  Queue Progress: <strong>{stats.completed}</strong> / {stats.total} processed (
+                  {stats.progressPercent}%)
                 </span>
-              )}
-            </div>
-
-            {/* Progress Bar */}
-            <div style={{ width: '100%', height: '8px', backgroundColor: '#0f172a', borderRadius: '4px', overflow: 'hidden', marginBottom: '12px' }}>
-              <div
-                style={{
-                  width: `${stats.progressPercent}%`,
-                  height: '100%',
-                  backgroundColor: '#38bdf8',
-                  transition: 'width 0.3s ease'
-                }}
-              />
-            </div>
-
-            {/* Quick Stats Grid */}
-            <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '13px', color: '#94a3b8' }}>
-              <span>Queued: <strong style={{ color: '#f8fafc' }}>{stats.queued}</strong></span>
-              <span>Running: <strong style={{ color: '#38bdf8' }}>{stats.running}</strong></span>
-              <span>Needs Review: <strong style={{ color: '#f97316' }}>{stats.needsReview}</strong></span>
-              <span>Approved: <strong style={{ color: '#10b981' }}>{stats.approved}</strong></span>
-              <span>Removed: <strong style={{ color: '#ef4444' }}>{stats.removed}</strong></span>
-              {stats.waitingNetwork > 0 && (
-                <span>Waiting Net: <strong style={{ color: '#f59e0b' }}>{stats.waitingNetwork}</strong></span>
-              )}
-              {stats.failed > 0 && (
-                <span>Failed: <strong style={{ color: '#ef4444' }}>{stats.failed}</strong></span>
-              )}
-            </div>
-          </div>
-
-          {/* Queue Items */}
-          <section>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-              <h2 style={{ margin: 0, fontSize: '18px', color: '#f8fafc' }}>
-                Moderation Queue ({sortedComments.length})
-              </h2>
-              <span style={{ fontSize: '12px', color: '#94a3b8' }}>
-                Sorted: Flagged violations first → Pending → OK → Finalized
-              </span>
-            </div>
-
-            {sortedComments.length === 0 ? (
-              <div
-                style={{
-                  textAlign: 'center',
-                  padding: '40px 20px',
-                  backgroundColor: '#1e293b',
-                  borderRadius: '8px',
-                  border: '1px dashed #475569',
-                  color: '#94a3b8'
-                }}
-              >
-                No comments in queue. Click <strong>"+ Load 20 Synthetic Samples"</strong> or <strong>"+ Add / Import Comments"</strong> to start.
+                {stats.queued > 0 && (
+                  <span style={{ color: '#38bdf8' }}>
+                    Estimated time remaining: ~{stats.etaSeconds}s (based on ~
+                    {(stats.avgLatency / 1000).toFixed(1)}s avg)
+                  </span>
+                )}
               </div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {sortedComments.map((comment) => {
-                  const isFinalized = comment.status === 'approved' || comment.status === 'removed';
-                  const isExplaining = explainingIds[comment.id] || false;
-                  const isCheckingCloud = checkingCloudIds[comment.id] || false;
-                  const errorDetails = comment.errorCode ? (APP_ERRORS[comment.errorCode as AppErrorCode] || mapErrorToAppError(comment.errorCode)) : null;
 
-                  return (
-                    <div
-                      key={comment.id}
-                      style={{
-                        backgroundColor: '#1e293b',
-                        borderRadius: '8px',
-                        border: '1px solid #334155',
-                        padding: '16px',
-                        opacity: isFinalized ? 0.75 : 1
-                      }}
+              {/* Progress Bar */}
+              <div
+                className="progress-track"
+                role="progressbar"
+                aria-label="Moderation queue progress"
+                aria-valuenow={stats.progressPercent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div className="progress-fill" style={{ width: `${stats.progressPercent}%` }} />
+              </div>
+
+              {/* Quick Stats Grid */}
+              <div className="quick-stats-row">
+                <span>
+                  Queued: <strong style={{ color: '#f8fafc' }}>{stats.queued}</strong>
+                </span>
+                <span>
+                  Running: <strong style={{ color: '#38bdf8' }}>{stats.running}</strong>
+                </span>
+                <span>
+                  Needs Review: <strong style={{ color: '#fb923c' }}>{stats.needsReview}</strong>
+                </span>
+                <span>
+                  Approved: <strong style={{ color: '#34d399' }}>{stats.approved}</strong>
+                </span>
+                <span>
+                  Removed: <strong style={{ color: '#f87171' }}>{stats.removed}</strong>
+                </span>
+                {stats.waitingNetwork > 0 && (
+                  <span>
+                    Waiting Net: <strong style={{ color: '#fbbf24' }}>{stats.waitingNetwork}</strong>
+                  </span>
+                )}
+                {stats.failed > 0 && (
+                  <span>
+                    Failed: <strong style={{ color: '#f87171' }}>{stats.failed}</strong>
+                  </span>
+                )}
+              </div>
+
+              {/* Inline Cloud & Network Gate Clarity */}
+              <div className="gate-guidance-strip">
+                {!isOnline ? (
+                  <span style={{ color: '#fecaca' }}>
+                    Browser is offline. On-device checks continue when ready; cloud checks pause
+                    until connectivity returns.
+                  </span>
+                ) : !hasConsented ? (
+                  <>
+                    <span>
+                      Cloud fallback is off (local-only mode). Non-Latin or uncertain items route
+                      to manual review unless consent is enabled.
+                    </span>
+                    <TactileButton
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setShowConsentModal(true)}
                     >
-                      {/* Card Header */}
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', fontSize: '12px' }}>
-                        <span style={{ color: '#64748b' }}>ID: {comment.id} (Rules: v{comment.rulesVersion})</span>
-                        <div>{getStatusBadge(comment.status)}</div>
-                      </div>
+                      Review Cloud Consent
+                    </TactileButton>
+                  </>
+                ) : (
+                  <span>
+                    Cloud fallback is enabled for non-Latin, long (&gt;1000 chars), or uncertain
+                    comments after PII regex masking.
+                  </span>
+                )}
+              </div>
+            </div>
 
-                      {/* Comment Text (Rendered as untrusted plain text) */}
-                      <div
-                        style={{
-                          fontSize: '15px',
-                          color: '#f8fafc',
-                          marginBottom: '12px',
-                          lineHeight: '1.4',
-                          wordBreak: 'break-word',
-                          whiteSpace: 'pre-wrap'
-                        }}
-                      >
-                        {comment.text}
-                      </div>
+            {/* Filter Chips & Search Bar */}
+            <div className="queue-controls-bar" role="region" aria-label="Queue Filters and Search">
+              <div className="filter-chips-group" role="group" aria-label="Filter comments by status">
+                {filterChips.map((chip) => (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    className="filter-chip"
+                    aria-pressed={statusFilter === chip.key}
+                    onClick={() => setStatusFilter(chip.key)}
+                  >
+                    <span>{chip.label}</span>
+                    <span>({chip.count})</span>
+                  </button>
+                ))}
+              </div>
 
-                      {/* Route Reason Banner */}
-                      {comment.routeReason && (
-                        <div style={{ fontSize: '12px', color: '#f59e0b', marginBottom: '8px' }}>
-                          ℹ️ {comment.routeReason}
-                        </div>
-                      )}
+              <div className="queue-search-group">
+                <label htmlFor="queue-search" className="field-label">
+                  Search:
+                </label>
+                <div className="queue-search-input-wrap">
+                  <span className="queue-search-icon" aria-hidden="true">
+                    <IconSearch size={15} />
+                  </span>
+                  <input
+                    id="queue-search"
+                    type="search"
+                    aria-label="Search comments"
+                    className="control-input queue-search-input"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Text, ID, or label..."
+                  />
+                </div>
+              </div>
+            </div>
 
-                      {/* Error Details Banner */}
-                      {errorDetails && (
-                        <div
-                          style={{
-                            backgroundColor: '#450a0a',
-                            borderLeft: '3px solid #ef4444',
-                            padding: '8px 12px',
-                            borderRadius: '4px',
-                            fontSize: '13px',
-                            color: '#fecaca',
-                            marginBottom: '12px'
-                          }}
-                        >
-                          <div>
-                            <strong style={{ color: '#f87171' }}>Error ({errorDetails.code}):</strong> {errorDetails.message}
-                          </div>
-                          <div style={{ marginTop: '4px', fontSize: '12px', color: '#fca5a5' }}>
-                            💡 <strong>Next Step:</strong> {errorDetails.nextStep}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Inference AI Suggestion Details */}
-                      {comment.modelLabel && comment.modelLabel !== 'invalid' && (
-                        <div
-                          style={{
-                            backgroundColor: '#0f172a',
-                            padding: '10px 12px',
-                            borderRadius: '6px',
-                            marginBottom: '12px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: '8px',
-                            fontSize: '13px'
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                            <span style={{ color: '#94a3b8' }}>Suggested Label:</span>
-                            <span
-                              style={{
-                                fontWeight: 700,
-                                color: getLabelColor(comment.modelLabel),
-                                textTransform: 'uppercase'
-                              }}
-                            >
-                              {comment.modelLabel}
-                            </span>
-                          </div>
-
-                          <div style={{ display: 'flex', gap: '12px', color: '#64748b', fontSize: '12px' }}>
-                            {comment.source && (
-                              <span>Source: {comment.source === 'on_device' ? 'Local Gemma' : 'Cloud Gemini'}</span>
-                            )}
-                            {comment.latencyMs !== undefined && <span>Latency: {comment.latencyMs}ms</span>}
-                          </div>
-                        </div>
-                      )}
-
-                      {/* On-Demand Explanation Display */}
-                      {comment.explanation && (
-                        <div
-                          style={{
-                            backgroundColor: '#0f172a',
-                            borderLeft: '3px solid #38bdf8',
-                            padding: '8px 12px',
-                            borderRadius: '4px',
-                            fontSize: '13px',
-                            color: '#cbd5e1',
-                            marginBottom: '12px'
-                          }}
-                        >
-                          <strong style={{ color: '#38bdf8' }}>Reason:</strong> {comment.explanation}
-                        </div>
-                      )}
-
-                      {/* Moderator Decision Controls */}
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          flexWrap: 'wrap',
-                          gap: '10px',
-                          paddingTop: '8px',
-                          borderTop: '1px solid #334155'
-                        }}
-                      >
-                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                          <button
-                            onClick={() => handleApprove(comment.id)}
-                            disabled={comment.status === 'approved'}
-                            style={{
-                              backgroundColor: comment.status === 'approved' ? '#064e3b' : '#10b981',
-                              color: '#fff',
-                              border: 'none',
-                              padding: '6px 12px',
-                              borderRadius: '6px',
-                              cursor: comment.status === 'approved' ? 'default' : 'pointer',
-                              fontSize: '13px',
-                              fontWeight: 600
-                            }}
-                          >
-                            ✓ Approve
-                          </button>
-
-                          <button
-                            onClick={() => handleRemove(comment.id)}
-                            disabled={comment.status === 'removed'}
-                            title="Removes comment in this application moderation view only"
-                            style={{
-                              backgroundColor: comment.status === 'removed' ? '#450a0a' : '#ef4444',
-                              color: '#fff',
-                              border: 'none',
-                              padding: '6px 12px',
-                              borderRadius: '6px',
-                              cursor: comment.status === 'removed' ? 'default' : 'pointer',
-                              fontSize: '13px',
-                              fontWeight: 600
-                            }}
-                          >
-                            ✕ Remove <span style={{ fontSize: '10px', opacity: 0.8 }}>(in this app only)</span>
-                          </button>
-
-                          {/* On-demand Explain Button */}
-                          {comment.modelLabel && (
-                            <button
-                              onClick={() => handleExplain(comment)}
-                              disabled={isExplaining}
-                              style={{
-                                backgroundColor: '#334155',
-                                color: '#cbd5e1',
-                                border: '1px solid #475569',
-                                padding: '6px 10px',
-                                borderRadius: '6px',
-                                cursor: isExplaining ? 'not-allowed' : 'pointer',
-                                fontSize: '12px'
-                              }}
-                            >
-                              {isExplaining ? 'Explaining...' : '💬 Explain'}
-                            </button>
-                          )}
-
-                          {/* Check in Cloud Button */}
-                          <button
-                            onClick={() => handleCheckInCloud(comment)}
-                            disabled={isCheckingCloud}
-                            title="Evaluates comment in cloud (obeys consent)"
-                            style={{
-                              backgroundColor: '#1e293b',
-                              color: '#38bdf8',
-                              border: '1px solid #0284c7',
-                              padding: '6px 10px',
-                              borderRadius: '6px',
-                              cursor: isCheckingCloud ? 'not-allowed' : 'pointer',
-                              fontSize: '12px'
-                            }}
-                          >
-                            {isCheckingCloud ? 'Checking Cloud...' : '☁️ Check in Cloud'}
-                          </button>
-                        </div>
-
-                        {/* Relabel human action */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <label style={{ fontSize: '12px', color: '#94a3b8' }}>Relabel:</label>
-                          <select
-                            value={comment.humanLabel || comment.modelLabel || 'ok'}
-                            onChange={(e) => handleRelabel(comment.id, e.target.value as Label)}
-                            style={{
-                              backgroundColor: '#0f172a',
-                              color: '#f8fafc',
-                              border: '1px solid #475569',
-                              padding: '4px 8px',
-                              borderRadius: '4px',
-                              fontSize: '12px'
-                            }}
-                          >
-                            {VALID_LABELS.map((label) => (
-                              <option key={label} value={label}>
-                                {label}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
+            {/* Human-Initiated Batch Triage Bar (mounted ONLY when selectedIds.size > 0) */}
+            {selectedIds.size > 0 && (
+              <div className="batch-triage-bar" role="region" aria-label="Batch Triage Actions">
+                <span className="batch-triage-bar__count">
+                  {selectedIds.size} comment{selectedIds.size === 1 ? '' : 's'} selected
+                </span>
+                <div className="batch-triage-bar__actions">
+                  <TactileButton variant="success" size="sm" onClick={handleBatchApprove}>
+                    Approve Selected
+                  </TactileButton>
+                  <TactileButton variant="danger" size="sm" onClick={handleBatchRemove}>
+                    Remove Selected (in this app only)
+                  </TactileButton>
+                  <TactileButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setSelectedIds(new Set())}
+                  >
+                    Clear Selection
+                  </TactileButton>
+                </div>
               </div>
             )}
-          </section>
-        </>
-      )}
+
+            {/* Queue Items */}
+            <section aria-labelledby="queue-heading">
+              <div className="queue-section-header">
+                <h2 id="queue-heading" style={{ margin: 0, fontSize: '18px', color: '#f8fafc' }}>
+                  Moderation Queue ({filteredComments.length})
+                </h2>
+                <span style={{ fontSize: '12px', color: '#94a3b8' }}>
+                  {isFiltered
+                    ? `Filtered from ${sortedComments.length} total items`
+                    : 'Sorted: Flagged violations first, then pending, OK, finalized'}
+                </span>
+              </div>
+
+              {sortedComments.length === 0 ? (
+                <div className="empty-state-box">
+                  <p style={{ margin: 0 }}>
+                    No comments in queue. Click <strong>&quot;+ Load 20 Synthetic Samples&quot;</strong>{' '}
+                    or <strong>&quot;+ Add / Import Comments&quot;</strong> to start.
+                  </p>
+                </div>
+              ) : filteredComments.length === 0 ? (
+                <div className="empty-state-box">
+                  <p style={{ margin: 0 }}>
+                    No comments match the current filter or search query.
+                  </p>
+                  <TactileButton variant="info" onClick={resetFilters}>
+                    Reset Filters
+                  </TactileButton>
+                </div>
+              ) : (
+                <div className="queue-list">
+                  {filteredComments.map((comment) => {
+                    const isFinalized =
+                      comment.status === 'approved' || comment.status === 'removed';
+                    const isExplaining = explainingIds[comment.id] || false;
+                    const isCheckingCloud = checkingCloudIds[comment.id] || false;
+                    const isFocused = focusedCommentId === comment.id;
+                    const isFlashing = recentDecisionId === comment.id;
+                    const errorDetails = comment.errorCode
+                      ? APP_ERRORS[comment.errorCode as AppErrorCode] ||
+                        mapErrorToAppError(comment.errorCode)
+                      : null;
+
+                    const cardClasses = [
+                      'comment-card',
+                      isFinalized ? 'comment-card--finalized' : '',
+                      comment.status === 'approved' ? 'comment-card--approved' : '',
+                      comment.status === 'removed' ? 'comment-card--removed' : '',
+                      isFocused ? 'comment-card--focused' : '',
+                      isFlashing ? 'comment-card--decision-flash' : ''
+                    ]
+                      .filter(Boolean)
+                      .join(' ');
+
+                    return (
+                      <div
+                        key={comment.id}
+                        ref={(el) => {
+                          cardRefs.current[comment.id] = el;
+                        }}
+                        className={cardClasses}
+                        data-focused={isFocused ? 'true' : undefined}
+                      >
+                        {/* Card Header */}
+                        <div className="comment-card-header">
+                          <div className="comment-card-id-row">
+                            <label
+                              htmlFor={`select-${comment.id}`}
+                              className="card-select-label"
+                              title={`Select comment ${comment.id}`}
+                            >
+                              <input
+                                id={`select-${comment.id}`}
+                                type="checkbox"
+                                className="card-select-checkbox"
+                                checked={selectedIds.has(comment.id)}
+                                onChange={() => toggleSelectComment(comment.id)}
+                              />
+                              <span className="sr-only">Select comment {comment.id}</span>
+                            </label>
+                            <span>
+                              ID: {comment.id} (Rules: v{comment.rulesVersion})
+                            </span>
+                          </div>
+                          <div>{getStatusBadge(comment.status)}</div>
+                        </div>
+
+                        {/* Comment Text (Rendered strictly as untrusted plain text) */}
+                        <div className="comment-body-text">{comment.text}</div>
+
+                        {/* Route Reason Banner */}
+                        {comment.routeReason && (
+                          <div className="comment-route-reason">
+                            <IconInfo size={14} />
+                            <span>{comment.routeReason}</span>
+                          </div>
+                        )}
+
+                        {/* Error Details Banner */}
+                        {errorDetails && (
+                          <div className="comment-error-box" role="alert">
+                            <div>
+                              <strong style={{ color: '#fca5a5' }}>
+                                Error ({errorDetails.code}):
+                              </strong>{' '}
+                              {errorDetails.message}
+                            </div>
+                            <div className="comment-error-next">
+                              <IconLightbulb size={14} />
+                              <span>
+                                <strong>Next Step:</strong> {errorDetails.nextStep}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Inference AI Suggestion Details */}
+                        {comment.modelLabel && comment.modelLabel !== 'invalid' && (
+                          <div className="comment-ai-meta">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                              <span style={{ color: '#94a3b8' }}>Suggested Label:</span>
+                              <span
+                                style={{
+                                  fontWeight: 700,
+                                  color: getLabelColor(comment.modelLabel),
+                                  textTransform: 'uppercase'
+                                }}
+                              >
+                                {comment.modelLabel}
+                              </span>
+                            </div>
+
+                            <div className="comment-ai-meta__stats">
+                              {comment.source && (
+                                <span>
+                                  Source:{' '}
+                                  {comment.source === 'on_device' ? 'Local Gemma' : 'Cloud Gemini'}
+                                </span>
+                              )}
+                              {comment.latencyMs !== undefined && (
+                                <span>Latency: {comment.latencyMs}ms</span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* On-Demand Explanation Display */}
+                        {comment.explanation && (
+                          <div className="comment-explanation-box">
+                            <strong style={{ color: '#38bdf8' }}>Reason:</strong>{' '}
+                            {comment.explanation}
+                          </div>
+                        )}
+
+                        {/* Moderator Decision Controls */}
+                        <div className="comment-actions">
+                          <div className="comment-actions__buttons">
+                            <TactileButton
+                              variant="success"
+                              size="sm"
+                              onClick={() => handleApprove(comment.id)}
+                              disabled={comment.status === 'approved'}
+                            >
+                              ✓ Approve
+                            </TactileButton>
+
+                            <TactileButton
+                              variant="danger"
+                              size="sm"
+                              onClick={() => handleRemove(comment.id)}
+                              disabled={comment.status === 'removed'}
+                              title="Removes comment in this application moderation view only"
+                            >
+                              <span>✕ Remove</span>
+                              <span className="btn-subtext">(in this app only)</span>
+                            </TactileButton>
+
+                            {/* On-demand Explain Button */}
+                            {comment.modelLabel && (
+                              <TactileButton
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => handleExplain(comment)}
+                                disabled={isExplaining}
+                              >
+                                <IconMessage size={14} />
+                                <span>{isExplaining ? 'Explaining...' : 'Explain'}</span>
+                              </TactileButton>
+                            )}
+
+                            {/* Check in Cloud Button */}
+                            <TactileButton
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => handleCheckInCloud(comment)}
+                              disabled={isCheckingCloud || !isOnline}
+                              title={
+                                !isOnline
+                                  ? 'Unavailable while browser is offline'
+                                  : hasConsented
+                                    ? 'Re-evaluates comment in cloud on demand'
+                                    : 'Opens Cloud AI Consent dialog before cloud evaluation'
+                              }
+                            >
+                              <IconCloud size={14} />
+                              <span>
+                                {isCheckingCloud ? 'Checking Cloud...' : 'Check in Cloud'}
+                              </span>
+                            </TactileButton>
+                          </div>
+
+                          {/* Relabel human action */}
+                          <div className="comment-relabel-group">
+                            <label htmlFor={`relabel-${comment.id}`} className="field-label">
+                              Relabel:
+                            </label>
+                            <select
+                              id={`relabel-${comment.id}`}
+                              className="control-select control-select--compact"
+                              value={comment.humanLabel || comment.modelLabel || 'ok'}
+                              onChange={(e) =>
+                                handleRelabel(comment.id, e.target.value as Label)
+                              }
+                            >
+                              {VALID_LABELS.map((label) => (
+                                <option key={label} value={label}>
+                                  {label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+      </main>
 
       {/* Add / Import Comments Modal */}
-      {showAddModal && (
-        <div
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            backgroundColor: 'rgba(0, 0, 0, 0.75)',
-            display: 'flex',
-            justifyContent: 'center',
-            alignItems: 'center',
-            zIndex: 1000,
-            padding: '20px'
-          }}
-        >
-          <div
-            style={{
-              backgroundColor: '#1e293b',
-              borderRadius: '8px',
-              border: '1px solid #475569',
-              maxWidth: '600px',
-              width: '100%',
-              padding: '24px',
-              boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)'
-            }}
+      <AccessibleModal
+        isOpen={showAddModal}
+        onClose={() => setShowAddModal(false)}
+        titleId="add-comments-title"
+        title="Add or Import Comments"
+        maxWidth="600px"
+        footer={
+          <>
+            <TactileButton variant="secondary" onClick={() => setShowAddModal(false)}>
+              Cancel
+            </TactileButton>
+            <TactileButton
+              variant="primary"
+              onClick={handleAddPastedComments}
+              disabled={!pastedText.trim()}
+            >
+              Add to Queue
+            </TactileButton>
+          </>
+        }
+      >
+        <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: '#94a3b8' }}>
+          Paste one or multiple comments below (one per line), or upload a <code>.txt</code> or{' '}
+          <code>.csv</code> file. All ingested comments are treated as untrusted text.
+        </p>
+
+        <div style={{ marginBottom: '16px' }}>
+          <label
+            htmlFor="paste-comments-textarea"
+            className="field-label"
+            style={{ marginBottom: '6px' }}
           >
-            <h2 style={{ margin: '0 0 12px 0', fontSize: '18px', color: '#38bdf8' }}>Add or Import Comments</h2>
-            <p style={{ margin: '0 0 16px 0', fontSize: '13px', color: '#94a3b8' }}>
-              Paste one or multiple comments below (one per line), or upload a <code>.txt</code> or <code>.csv</code> file.
-              All ingested comments are treated as untrusted text.
-            </p>
-
-            <textarea
-              rows={5}
-              value={pastedText}
-              onChange={(e) => setPastedText(e.target.value)}
-              placeholder="Paste comments here (one per line)..."
-              style={{
-                width: '100%',
-                padding: '10px',
-                backgroundColor: '#0f172a',
-                border: '1px solid #475569',
-                borderRadius: '6px',
-                color: '#f8fafc',
-                fontSize: '13px',
-                marginBottom: '16px',
-                boxSizing: 'border-box'
-              }}
-            />
-
-            <div style={{ marginBottom: '20px' }}>
-              <label style={{ display: 'block', fontSize: '13px', color: '#cbd5e1', marginBottom: '6px' }}>
-                Or import from file (.txt or .csv):
-              </label>
-              <input
-                type="file"
-                accept=".txt,.csv"
-                onChange={handleFileUpload}
-                style={{ fontSize: '13px', color: '#94a3b8' }}
-              />
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-              <button
-                onClick={() => setShowAddModal(false)}
-                style={{
-                  backgroundColor: '#334155',
-                  color: '#cbd5e1',
-                  border: 'none',
-                  padding: '8px 16px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  fontSize: '13px'
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleAddPastedComments}
-                disabled={!pastedText.trim()}
-                style={{
-                  backgroundColor: '#2563eb',
-                  color: '#fff',
-                  border: 'none',
-                  padding: '8px 16px',
-                  borderRadius: '6px',
-                  cursor: pastedText.trim() ? 'pointer' : 'not-allowed',
-                  fontSize: '13px',
-                  fontWeight: 600
-                }}
-              >
-                Add to Queue
-              </button>
-            </div>
-          </div>
+            Comments (one per line):
+          </label>
+          <textarea
+            id="paste-comments-textarea"
+            className="control-textarea"
+            rows={5}
+            value={pastedText}
+            onChange={(e) => setPastedText(e.target.value)}
+            placeholder="Paste comments here (one per line)..."
+          />
         </div>
-      )}
+
+        <div>
+          <label
+            htmlFor="import-comments-file"
+            className="field-label"
+            style={{ marginBottom: '6px' }}
+          >
+            Or import from file (.txt or .csv):
+          </label>
+          <input
+            id="import-comments-file"
+            type="file"
+            accept=".txt,.csv"
+            className="control-file"
+            onChange={handleFileUpload}
+          />
+        </div>
+      </AccessibleModal>
 
       {/* Cloud Consent Modal */}
-      {showConsentModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="consent-title"
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            backgroundColor: 'rgba(0, 0, 0, 0.75)',
-            display: 'flex',
-            justifyContent: 'center',
-            alignItems: 'center',
-            zIndex: 1000,
-            padding: '20px'
-          }}
-        >
-          <div
-            style={{
-              backgroundColor: '#1e293b',
-              borderRadius: '8px',
-              border: '1px solid #475569',
-              maxWidth: '520px',
-              width: '100%',
-              padding: '24px',
-              boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)'
-            }}
-          >
-            <h2 id="consent-title" style={{ margin: '0 0 12px 0', fontSize: '20px', color: '#38bdf8' }}>
-              Cloud AI Consent & Terms
-            </h2>
-
-            <p style={{ margin: '0 0 14px 0', fontSize: '14px', lineHeight: '1.5', color: '#cbd5e1' }}>
-              MQuen Local runs strictly on-device by default. Enabling cloud fallback transmits non-Latin or complex
-              text to Google&apos;s Gemini 3.5 Flash Lite via Firebase AI Logic.
-            </p>
-
-            <div
-              style={{
-                backgroundColor: '#0f172a',
-                padding: '14px',
-                borderRadius: '6px',
-                marginBottom: '16px',
-                fontSize: '13px',
-                color: '#cbd5e1',
-                lineHeight: '1.5'
-              }}
-            >
-              <strong style={{ color: '#f59e0b' }}>Please confirm the following three criteria:</strong>
-              <ul style={{ margin: '8px 0 0 0', paddingLeft: '20px' }}>
-                <li>Free-tier content sent to cloud may be used by Google and read by human reviewers.</li>
-                <li>You are moderating synthetic or non-personal text only (no real personal data).</li>
-                <li>You are <strong>not</strong> located in the EEA, UK, or Switzerland.</li>
-              </ul>
-            </div>
-
-            <p style={{ margin: '0 0 20px 0', fontSize: '12px', color: '#94a3b8' }}>
-              <em>Consent is off by default and revocable at any time. Revoking consent immediately stops all queued cloud processing.</em>
-            </p>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
-              {hasConsented ? (
-                <button
-                  onClick={() => {
-                    setHasConsented(false);
-                    localStorage.setItem('mquen_cloud_consent', 'false');
-                    setShowConsentModal(false);
-                  }}
-                  style={{
-                    backgroundColor: '#dc2626',
-                    color: '#fff',
-                    border: 'none',
-                    padding: '8px 16px',
-                    borderRadius: '6px',
-                    cursor: 'pointer',
-                    fontSize: '13px',
-                    fontWeight: 600
-                  }}
-                >
-                  Revoke Cloud Consent
-                </button>
-              ) : (
-                <button
-                  onClick={() => {
-                    setHasConsented(true);
-                    localStorage.setItem('mquen_cloud_consent', 'true');
-                    setShowConsentModal(false);
-                  }}
-                  style={{
-                    backgroundColor: '#2563eb',
-                    color: '#fff',
-                    border: 'none',
-                    padding: '8px 16px',
-                    borderRadius: '6px',
-                    cursor: 'pointer',
-                    fontSize: '13px',
-                    fontWeight: 600
-                  }}
-                >
-                  I Agree & Enable Cloud
-                </button>
-              )}
-
-              <button
-                onClick={() => setShowConsentModal(false)}
-                style={{
-                  backgroundColor: '#334155',
-                  color: '#cbd5e1',
-                  border: 'none',
-                  padding: '8px 16px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  fontSize: '13px'
+      <AccessibleModal
+        isOpen={showConsentModal}
+        onClose={() => setShowConsentModal(false)}
+        titleId="consent-title"
+        title="Cloud AI Consent & Terms"
+        maxWidth="520px"
+        footer={
+          <>
+            {hasConsented ? (
+              <TactileButton
+                variant="danger"
+                onClick={() => {
+                  setHasConsented(false);
+                  localStorage.setItem('mquen_cloud_consent', 'false');
+                  setShowConsentModal(false);
+                  showToast('info', 'Cloud consent revoked. Queued cloud items moved to manual review.');
                 }}
               >
-                Close
-              </button>
-            </div>
-          </div>
+                Revoke Cloud Consent
+              </TactileButton>
+            ) : (
+              <TactileButton
+                variant="primary"
+                onClick={() => {
+                  setHasConsented(true);
+                  localStorage.setItem('mquen_cloud_consent', 'true');
+                  setShowConsentModal(false);
+                  showToast('success', 'Cloud consent enabled for fallback classification.');
+                }}
+              >
+                I Agree & Enable Cloud
+              </TactileButton>
+            )}
+
+            <TactileButton variant="secondary" onClick={() => setShowConsentModal(false)}>
+              Close
+            </TactileButton>
+          </>
+        }
+      >
+        <p style={{ margin: '0 0 14px 0', fontSize: '14px', lineHeight: '1.5', color: '#cbd5e1' }}>
+          MQuen Local runs strictly on-device by default. Enabling cloud fallback transmits
+          non-Latin or complex text to Google&apos;s Gemini 3.5 Flash Lite via Firebase AI Logic.
+        </p>
+
+        <div
+          style={{
+            backgroundColor: '#0f172a',
+            padding: '14px',
+            borderRadius: '6px',
+            border: '1px solid #334155',
+            marginBottom: '16px',
+            fontSize: '13px',
+            color: '#cbd5e1',
+            lineHeight: '1.5'
+          }}
+        >
+          <strong style={{ color: '#fbbf24' }}>Please confirm the following three criteria:</strong>
+          <ul style={{ margin: '8px 0 0 0', paddingLeft: '20px' }}>
+            <li>Free-tier content sent to cloud may be used by Google and read by human reviewers.</li>
+            <li>You are moderating synthetic or non-personal text only (no real personal data).</li>
+            <li>
+              You are <strong>not</strong> located in the EEA, UK, or Switzerland.
+            </li>
+          </ul>
         </div>
-      )}
+
+        <p style={{ margin: 0, fontSize: '12px', color: '#94a3b8' }}>
+          <em>
+            Consent is off by default and revocable at any time. Revoking consent immediately stops
+            all queued cloud processing.
+          </em>
+        </p>
+      </AccessibleModal>
+
+      {/* Clear All Confirmation Modal (replaces window.confirm) */}
+      <AccessibleModal
+        isOpen={showClearConfirm}
+        onClose={() => setShowClearConfirm(false)}
+        titleId="clear-confirm-title"
+        title="Clear All Comments?"
+        maxWidth="460px"
+        footer={
+          <>
+            <TactileButton variant="secondary" onClick={() => setShowClearConfirm(false)}>
+              Cancel
+            </TactileButton>
+            <TactileButton variant="danger" onClick={handleConfirmClearAll}>
+              Confirm Clear All
+            </TactileButton>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: '14px', color: '#cbd5e1', lineHeight: '1.5' }}>
+          This removes all {comments.length} queued and reviewed comment(s) from local IndexedDB
+          storage in this browser.
+        </p>
+      </AccessibleModal>
+
+      {/* Keyboard Shortcuts Modal (?) */}
+      <AccessibleModal
+        isOpen={showShortcutsModal}
+        onClose={() => setShowShortcutsModal(false)}
+        titleId="shortcuts-title"
+        title="Keyboard Triage Shortcuts"
+        maxWidth="480px"
+        footer={
+          <TactileButton variant="secondary" onClick={() => setShowShortcutsModal(false)}>
+            Close
+          </TactileButton>
+        }
+      >
+        <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: '#94a3b8' }}>
+          Shortcuts work when no text field or dialog is focused. Decisions always require explicit
+          human input.
+        </p>
+        <ul className="shortcuts-list">
+          <li className="shortcut-row">
+            <span>Focus next visible comment</span>
+            <kbd className="kbd-key">j</kbd>
+          </li>
+          <li className="shortcut-row">
+            <span>Focus previous visible comment</span>
+            <kbd className="kbd-key">k</kbd>
+          </li>
+          <li className="shortcut-row">
+            <span>Approve focused comment</span>
+            <kbd className="kbd-key">a</kbd>
+          </li>
+          <li className="shortcut-row">
+            <span>Remove focused comment (in this app only)</span>
+            <kbd className="kbd-key">r</kbd>
+          </li>
+          <li className="shortcut-row">
+            <span>Explain focused comment</span>
+            <kbd className="kbd-key">e</kbd>
+          </li>
+          <li className="shortcut-row">
+            <span>Toggle this shortcuts dialog</span>
+            <kbd className="kbd-key">?</kbd>
+          </li>
+          <li className="shortcut-row">
+            <span>Close active dialog</span>
+            <kbd className="kbd-key">Esc</kbd>
+          </li>
+        </ul>
+      </AccessibleModal>
     </div>
   );
 }
+
 export default App;
