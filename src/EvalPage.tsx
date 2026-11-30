@@ -95,6 +95,10 @@ export const EvalPage: React.FC<EvalPageProps> = ({
     setRules(parsedRules);
   }, []);
 
+  const testCount = items.filter((item) => item.split === 'test').length;
+  const tuneCount = items.filter((item) => item.split === 'tune').length;
+  const allCount = items.length;
+
   const filteredItems = items.filter((item) => {
     if (selectedSplit === 'all') return true;
     return item.split === selectedSplit;
@@ -149,6 +153,7 @@ export const EvalPage: React.FC<EvalPageProps> = ({
 
     const predictions: EvalPrediction[] = [];
     const total = filteredItems.length;
+    let errorCount = 0;
 
     const tracked = cloudRequired
       ? cloudConsent.trackCloudController()
@@ -182,6 +187,7 @@ export const EvalPage: React.FC<EvalPageProps> = ({
         if (tracked.controller.signal.aborted) break;
 
         if (cloudRequired && !cloudConsent.hasConsented()) {
+          errorCount += 1;
           setErrorLog((previous) => [
             ...previous,
             'Cloud consent was revoked. Evaluation stopped.'
@@ -216,6 +222,7 @@ export const EvalPage: React.FC<EvalPageProps> = ({
             result.source === 'in_cloud' &&
             !cloudConsent.hasConsented()
           ) {
+            errorCount += 1;
             setErrorLog((previous) => [
               ...previous,
               `[Item ${item.id}]: Cloud consent revoked; result discarded.`
@@ -259,6 +266,7 @@ export const EvalPage: React.FC<EvalPageProps> = ({
             tracked.controller.signal.aborted ||
             message.includes('consent_revoked')
           ) {
+            errorCount += 1;
             setErrorLog((previous) => [
               ...previous,
               `[Item ${item.id}]: Evaluation cancelled (${message}).`
@@ -267,6 +275,7 @@ export const EvalPage: React.FC<EvalPageProps> = ({
           }
 
           // Failed inference is logged, not counted as a prediction.
+          errorCount += 1;
           setErrorLog((previous) => [
             ...previous,
             `[Item ${item.id}]: ${message}`
@@ -279,6 +288,7 @@ export const EvalPage: React.FC<EvalPageProps> = ({
       const message =
         error instanceof Error ? error.message : String(error);
 
+      errorCount += 1;
       setErrorLog((previous) => [
         ...previous,
         `Benchmark error: ${message}`
@@ -343,8 +353,15 @@ export const EvalPage: React.FC<EvalPageProps> = ({
 
     setMarkdownOutput(generatedMarkdown);
 
+    const toastTone: ToastItem['tone'] =
+      predictions.length === 0 && errorCount > 0
+        ? 'warning'
+        : errorCount > 0
+          ? 'warning'
+          : 'success';
+
     showToast(
-      'success',
+      toastTone,
       `Evaluation finished: ${predictions.length} successful results out of ${total} comments.`
     );
   };
@@ -459,15 +476,15 @@ export const EvalPage: React.FC<EvalPageProps> = ({
             }
           >
             <option value="test">
-              Test Split (Held-out Benchmark: 30 comments)
+              Test Split (Held-out Benchmark: {testCount} comments)
             </option>
 
             <option value="tune">
-              Tune Split (Calibration: 30 comments)
+              Tune Split (Calibration: {tuneCount} comments)
             </option>
 
             <option value="all">
-              All (Full Dataset: 60 comments)
+              All (Full Dataset: {allCount} comments)
             </option>
           </select>
         </div>

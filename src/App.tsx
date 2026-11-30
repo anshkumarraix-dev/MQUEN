@@ -936,6 +936,14 @@ export function App() {
         if (focusedComment.modelLabel && !explainingIds[focusedComment.id]) {
           handleExplain(focusedComment);
         }
+        return;
+      }
+
+      if (e.key === 'i') {
+        e.preventDefault();
+        setInspectedCommentId((prev) =>
+          prev === focusedComment.id ? null : focusedComment.id
+        );
       }
     };
 
@@ -1524,6 +1532,10 @@ export function App() {
           <li className="shortcut-row">
             <span>Explain focused comment</span>
             <kbd className="kbd-key">e</kbd>
+          </li>
+          <li className="shortcut-row">
+            <span>Inspect focused comment</span>
+            <kbd className="kbd-key">i</kbd>
           </li>
           <li className="shortcut-row">
             <span>Toggle this shortcuts dialog</span>

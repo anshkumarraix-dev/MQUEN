@@ -70,6 +70,11 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
 }) => {
   const [guardrailOpen, setGuardrailOpen] = useState(false);
   const guardrailRef = useRef<HTMLDivElement | null>(null);
+  const guardrailBtnRef = useRef<HTMLButtonElement | null>(null);
+  const mobileDrawerRef = useRef<HTMLElement | null>(null);
+  const previousMobileFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseMobileRef = useRef(onCloseMobile);
+  onCloseMobileRef.current = onCloseMobile;
 
   useEffect(() => {
     if (!guardrailOpen) return;
@@ -78,20 +83,91 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
         setGuardrailOpen(false);
       }
     };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setGuardrailOpen(false);
+        guardrailBtnRef.current?.focus();
+      }
+    };
     document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc, true);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc, true);
+    };
   }, [guardrailOpen]);
 
   useEffect(() => {
     if (!isMobileOpen) return;
-    const handleEsc = (e: KeyboardEvent) => {
+
+    const FOCUSABLE_SELECTOR =
+      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+    previousMobileFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const drawer = mobileDrawerRef.current;
+      if (!drawer) return;
+      const closeBtn = drawer.querySelector<HTMLElement>('.sidebar-mobile-close');
+      if (closeBtn) {
+        closeBtn.focus();
+        return;
+      }
+      const focusables = drawer.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+      if (focusables.length > 0) {
+        focusables[0].focus();
+      } else {
+        drawer.focus();
+      }
+    });
+
+    const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onCloseMobile();
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseMobileRef.current();
+        return;
+      }
+
+      if (e.key !== 'Tab') return;
+      const drawer = mobileDrawerRef.current;
+      if (!drawer) return;
+
+      const focusables = Array.from(drawer.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusables.length === 0) {
+        e.preventDefault();
+        drawer.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+
+      if (e.shiftKey) {
+        if (active === first || !drawer.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !drawer.contains(active)) {
+        e.preventDefault();
+        first.focus();
       }
     };
-    window.addEventListener('keydown', handleEsc);
-    return () => window.removeEventListener('keydown', handleEsc);
-  }, [isMobileOpen, onCloseMobile]);
+
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      document.removeEventListener('keydown', handleKeyDown, true);
+      const prev = previousMobileFocusRef.current;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, [isMobileOpen]);
 
   const onDeviceLabel =
     deviceAvailability === 'unavailable'
@@ -329,6 +405,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
           onMouseLeave={() => setGuardrailOpen(false)}
         >
           <button
+            ref={guardrailBtnRef}
             type="button"
             className="guardrail-badge-btn"
             aria-expanded={guardrailOpen}
@@ -390,7 +467,14 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({
             if (e.target === e.currentTarget) onCloseMobile();
           }}
         >
-          <aside className="app-sidebar app-sidebar--drawer" aria-label="Mobile Navigation Drawer">
+          <aside
+            ref={mobileDrawerRef}
+            className="app-sidebar app-sidebar--drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Mobile Navigation Drawer"
+            tabIndex={-1}
+          >
             {sidebarContent}
           </aside>
         </div>

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { Comment, Label, VALID_LABELS } from '../core/types';
 import { AppErrorDetails } from '../core/errors';
@@ -62,6 +62,88 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
   onRelabel
 }) => {
   const reducedMotion = useReducedMotion();
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const isOpen = Boolean(comment);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const FOCUSABLE_SELECTOR =
+      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+    const isOverlayViewport = () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 1240px)').matches;
+
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const rafId = window.requestAnimationFrame(() => {
+      if (!isOverlayViewport()) return;
+      const drawer = drawerRef.current;
+      if (!drawer) return;
+      const closeBtn = drawer.querySelector<HTMLElement>('.inspector-close-btn');
+      if (closeBtn) {
+        closeBtn.focus();
+        return;
+      }
+      const focusables = drawer.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+      if (focusables.length > 0) {
+        focusables[0].focus();
+      } else {
+        drawer.focus();
+      }
+    });
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+
+      if (e.key !== 'Tab' || !isOverlayViewport()) return;
+      const drawer = drawerRef.current;
+      if (!drawer) return;
+
+      const focusables = Array.from(drawer.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusables.length === 0) {
+        e.preventDefault();
+        drawer.focus();
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+
+      if (e.shiftKey) {
+        if (active === first || !drawer.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !drawer.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown, true);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      document.removeEventListener('keydown', handleKeyDown, true);
+      const prev = previousFocusRef.current;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, [isOpen]);
 
   if (!comment) return null;
 
@@ -70,9 +152,11 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
 
   return (
     <motion.aside
+      ref={drawerRef}
       key={comment.id}
       className="inspector-drawer"
       aria-label="Comment Inspector"
+      tabIndex={-1}
       initial={reducedMotion ? false : { opacity: 0, x: 24 }}
       animate={reducedMotion ? undefined : { opacity: 1, x: 0 }}
       exit={reducedMotion ? undefined : { opacity: 0, x: 24, transition: { duration: 0.16 } }}
@@ -123,7 +207,7 @@ export const InspectorDrawer: React.FC<InspectorDrawerProps> = ({
           <div className="inspector-meta-cell">
             <span className="inspector-meta-cell__label">Latency</span>
             <span className="inspector-meta-cell__value mono-metric">
-              {comment.latencyMs !== undefined ? `${comment.latencyMs}ms` : '—'}
+              {comment.latencyMs !== undefined ? `${comment.latencyMs}ms` : 'N/A'}
             </span>
           </div>
         </div>

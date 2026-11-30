@@ -261,7 +261,11 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
 
           {draftRules.length < 5 && (
             <div className="rehearsal-add-rule-row">
+              <label htmlFor="rehearsal-draft-rule-input" className="sr-only">
+                Draft rule text
+              </label>
               <input
+                id="rehearsal-draft-rule-input"
                 type="text"
                 className="control-input"
                 placeholder="Draft rule text (e.g. No advertising without flair)..."
@@ -409,7 +413,7 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
                             {c.draftVerdict} ({c.draftLabel || ''})
                           </span>
                         ) : (
-                          <span style={{ color: '#64748b' }}>pending</span>
+                          <span style={{ color: '#94a3b8' }}>pending</span>
                         )}
                       </td>
                       <td>
@@ -420,7 +424,7 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
                             {c.outcome.replace('_', ' ')}
                           </span>
                         ) : (
-                          <span style={{ color: '#64748b' }}>—</span>
+                          <span style={{ color: '#94a3b8' }}>-</span>
                         )}
                       </td>
                     </tr>

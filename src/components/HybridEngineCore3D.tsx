@@ -267,7 +267,7 @@ export const HybridEngineCore3D: React.FC<HybridEngineCore3DProps> = ({ state, l
   );
   const [webglReady, setWebglReady] = useState<boolean>(false);
   const [hovered, setHovered] = useState<boolean>(false);
-  const [spinImpulse, setSpinImpulse] = useState<number>(0);
+  const [userPaused, setUserPaused] = useState<boolean>(false);
 
   useEffect(() => {
     setWebglReady(canUseWebGL());
@@ -281,18 +281,22 @@ export const HybridEngineCore3D: React.FC<HybridEngineCore3DProps> = ({ state, l
     };
   }, []);
 
-  const paused = Boolean(reducedMotion) || isTabHidden;
+  const paused = Boolean(reducedMotion) || isTabHidden || userPaused;
   const fallback = <CoreFallbackSvg state={state} />;
+  const stateLabel = `${label}. ${
+    userPaused ? 'Core animation paused. Activate to resume.' : 'Core animation active. Activate to pause.'
+  }`;
 
   return (
     <button
       type="button"
       className={`engine-core-shell engine-core-shell--${state}`}
-      title={label}
-      aria-label={label}
+      title={stateLabel}
+      aria-label={stateLabel}
+      aria-pressed={userPaused}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      onClick={() => setSpinImpulse((n) => n + 1)}
+      onClick={() => setUserPaused((prev) => !prev)}
     >
       {webglReady ? (
         <CoreErrorBoundary fallback={fallback}>
@@ -307,7 +311,7 @@ export const HybridEngineCore3D: React.FC<HybridEngineCore3DProps> = ({ state, l
             <NeuralCoreMesh
               engineState={state}
               hovered={hovered}
-              spinImpulse={spinImpulse}
+              spinImpulse={0}
               paused={paused}
             />
           </Canvas>

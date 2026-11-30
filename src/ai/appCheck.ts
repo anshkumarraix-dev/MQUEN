@@ -102,41 +102,53 @@ export function initAppCheck(app: FirebaseApp): AppCheck {
     return existingInstance;
   }
 
-  const isDev = Boolean(import.meta.env.DEV);
-
-  const validation = validateAppCheckEnv(
-    {
-      VITE_RECAPTCHA_SITE_KEY:
-        import.meta.env.VITE_RECAPTCHA_SITE_KEY,
-
-      // Debug token configuration is excluded from production.
-      VITE_FIREBASE_APPCHECK_DEBUG_TOKEN: isDev
-        ? import.meta.env.VITE_FIREBASE_APPCHECK_DEBUG_TOKEN
-        : undefined
-    },
-    isDev
-  );
-
-  if (!validation.valid || !validation.siteKey) {
-    throw new Error(
-      validation.errorMessage ||
-      'app_check_failed: App Check configuration is invalid.'
+  if (import.meta.env.DEV) {
+    const validation = validateAppCheckEnv(
+      {
+        VITE_RECAPTCHA_SITE_KEY:
+          import.meta.env.VITE_RECAPTCHA_SITE_KEY,
+        VITE_FIREBASE_APPCHECK_DEBUG_TOKEN:
+          import.meta.env.VITE_FIREBASE_APPCHECK_DEBUG_TOKEN
+      },
+      true
     );
+
+    if (!validation.valid || !validation.siteKey) {
+      throw new Error(
+        validation.errorMessage ||
+        'app_check_failed: App Check configuration is invalid.'
+      );
+    }
+
+    // Configure the official Firebase App Check debug token mechanism
+    // only in development builds.
+    if (validation.debugToken !== undefined) {
+      (
+        self as {
+          FIREBASE_APPCHECK_DEBUG_TOKEN?: string | boolean;
+        }
+      ).FIREBASE_APPCHECK_DEBUG_TOKEN = validation.debugToken;
+    }
+
+    const instance = initializeAppCheck(app, {
+      provider: new ReCaptchaEnterpriseProvider(validation.siteKey),
+      isTokenAutoRefreshEnabled: true
+    });
+
+    appCheckInstances.set(app, instance);
+    return instance;
   }
 
-  // Configure the official Firebase App Check debug token mechanism
-  // only in development builds.
-  if (isDev && validation.debugToken !== undefined) {
-    (
-      self as {
-        FIREBASE_APPCHECK_DEBUG_TOKEN?: string | boolean;
-      }
-    ).FIREBASE_APPCHECK_DEBUG_TOKEN = validation.debugToken;
+  const siteKey = import.meta.env.VITE_RECAPTCHA_SITE_KEY?.trim() ?? '';
+  if (!siteKey || isPlaceholderEnvValue(siteKey)) {
+    throw new Error(
+      'app_check_failed: Missing valid VITE_RECAPTCHA_SITE_KEY in production. App Check cannot be initialized.'
+    );
   }
 
   // Initialize App Check using reCAPTCHA Enterprise.
   const instance = initializeAppCheck(app, {
-    provider: new ReCaptchaEnterpriseProvider(validation.siteKey),
+    provider: new ReCaptchaEnterpriseProvider(siteKey),
     isTokenAutoRefreshEnabled: true
   });
 

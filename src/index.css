@@ -1,4 +1,4 @@
-/* MQuen Local — Linear / Vercel / Raycast Command Center Design System */
+/* MQuen Local Obsidian Command Center Design System */
 :root {
   /* 3-Layer Obsidian Surface Scale */
   --layer-canvas: #05070a;
@@ -13,8 +13,8 @@
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-default: rgba(255, 255, 255, 0.1);
   --border-strong: rgba(255, 255, 255, 0.16);
-  --border-control: rgba(255, 255, 255, 0.12);
-  --border-control-strong: rgba(255, 255, 255, 0.24);
+  --border-control: rgba(255, 255, 255, 0.38);
+  --border-control-strong: rgba(255, 255, 255, 0.54);
   --shadow-card: 0 14px 36px -18px rgba(0, 0, 0, 0.85);
 
   /* Rule Rehearsal Modal & Legacy Compatibility Tokens */
@@ -35,7 +35,7 @@
   --text-secondary: #cbd5e1;
   --text-finalized: #e2e8f0;
   --text-muted: #94a3b8;
-  --text-tertiary: #64748b;
+  --text-tertiary: #94a3b8;
   --text-accent: #38bdf8;
   --text-accent-soft: #7dd3fc;
   --focus-ring: #38bdf8;
@@ -322,9 +322,12 @@ input[type='color'] {
 
 .sidebar-link-btn {
   align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
   background: transparent;
   border: none;
-  padding: 2px 0;
+  padding: 6px 0;
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 500;
@@ -468,7 +471,7 @@ input[type='color'] {
 }
 
 .control-input--sm {
-  min-height: 38px !important;
+  min-height: 44px !important;
   padding: 6px 10px !important;
   font-size: 12px !important;
 }
@@ -589,8 +592,10 @@ input[type='color'] {
    ========================================================================== */
 .engine-core-shell {
   position: relative;
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   flex-shrink: 0;
   padding: 0;
   border-radius: 10px;
@@ -809,8 +814,8 @@ input[type='color'] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 36px;
-  padding: 4px 11px;
+  min-height: 44px;
+  padding: 6px 12px;
   border-radius: 9999px;
   background-color: rgba(244, 63, 94, 0.12);
   border: 1px solid rgba(244, 63, 94, 0.35);
@@ -848,11 +853,11 @@ input[type='color'] {
 
 .system-health-popover__close {
   background: transparent;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-control);
   border-radius: 6px;
   color: var(--text-muted);
-  min-width: 28px;
-  min-height: 28px;
+  min-width: 44px;
+  min-height: 44px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -891,7 +896,7 @@ input[type='color'] {
   font-weight: 600;
   line-height: 1.25;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-control);
   background-color: rgba(255, 255, 255, 0.04);
   color: var(--text-finalized);
   box-shadow: var(--rim-subtle);
@@ -925,14 +930,14 @@ input[type='color'] {
 
 /* Primary Glowing CTA (+ Load 20 Synthetic Samples, Add to Queue, Run Benchmark) */
 .tactile-btn--primary {
-  background: linear-gradient(135deg, rgba(6, 182, 212, 0.92) 0%, rgba(79, 70, 229, 0.92) 100%);
+  background: linear-gradient(135deg, rgba(21, 94, 117, 0.95) 0%, rgba(55, 48, 163, 0.95) 100%);
   color: #ffffff;
   border-color: rgba(125, 211, 252, 0.55);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 0 22px rgba(34, 211, 238, 0.28);
 }
 
 .tactile-btn--primary:hover:not(:disabled) {
-  background: linear-gradient(135deg, rgba(34, 211, 238, 0.98) 0%, rgba(99, 102, 241, 0.98) 100%);
+  background: linear-gradient(135deg, rgba(14, 116, 144, 0.98) 0%, rgba(67, 56, 202, 0.98) 100%);
   border-color: rgba(165, 243, 252, 0.8);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 0 28px rgba(34, 211, 238, 0.42);
 }
@@ -940,13 +945,13 @@ input[type='color'] {
 .tactile-btn--secondary {
   background-color: rgba(255, 255, 255, 0.04);
   color: var(--text-finalized);
-  border-color: rgba(255, 255, 255, 0.08);
+  border-color: var(--border-control);
 }
 
 .tactile-btn--secondary:hover:not(:disabled) {
   background-color: rgba(255, 255, 255, 0.08);
   color: var(--text-primary);
-  border-color: rgba(255, 255, 255, 0.16);
+  border-color: var(--border-control-strong);
 }
 
 .tactile-btn--info {
@@ -2062,11 +2067,14 @@ input[type='color'] {
 .error-pill-toggle {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  padding: 3px 8px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 10px;
   border-radius: 6px;
   background: transparent;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-control);
   color: var(--text-muted);
   font-family: inherit;
   font-size: 11px;
@@ -2601,8 +2609,19 @@ input[type='color'] {
   }
 
   .tactile-btn,
+  .sidebar-nav-item,
+  .rules-accordion-trigger,
   .rules-accordion-body,
   .rules-accordion-chevron svg,
+  .system-health-pill,
+  .control-input,
+  .control-select,
+  .control-textarea,
+  .control-file,
+  .comment-actions__secondary,
+  .engine-core-shell,
+  .guardrail-badge-btn,
+  .error-pill-toggle,
   .modal-backdrop,
   .modal-panel,
   .comment-card,

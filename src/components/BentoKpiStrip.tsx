@@ -104,7 +104,7 @@ export const BentoKpiStrip: React.FC<BentoKpiStripProps> = ({ stats }) => {
           <div>
             <div
               className="bento-card__big-value"
-              style={{ color: stats.failed > 0 ? '#f43f5e' : '#64748b' }}
+              style={{ color: stats.failed > 0 ? '#f43f5e' : '#94a3b8' }}
             >
               <AnimatedCounter value={stats.failed} />
             </div>

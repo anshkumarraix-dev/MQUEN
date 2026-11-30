@@ -15,6 +15,7 @@ import {
   IconClock,
   IconCloud,
   IconCpu,
+  IconEye,
   IconInfo,
   IconLightbulb,
   IconMessage,
@@ -227,10 +228,8 @@ export const ModerationCard = forwardRef<HTMLDivElement, ModerationCardProps>(
     return (
       <motion.div
         ref={ref}
-        layout={reducedMotion ? false : 'position'}
         initial={reducedMotion ? false : { opacity: 0, y: 10, scale: 0.98 }}
-        whileInView={reducedMotion ? undefined : { opacity: 1, y: 0, scale: 1 }}
-        viewport={{ once: true, amount: 'some' }}
+        animate={reducedMotion ? undefined : { opacity: 1, y: 0, scale: 1 }}
         exit={reducedMotion ? undefined : { opacity: 0, scale: 0.97, transition: { duration: 0.16 } }}
         transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
         style={
@@ -410,6 +409,17 @@ export const ModerationCard = forwardRef<HTMLDivElement, ModerationCardProps>(
             </div>
 
             <div className="comment-actions__secondary">
+              <TactileButton
+                variant="secondary"
+                size="sm"
+                onClick={() => onInspect(comment.id)}
+                aria-expanded={isInspected}
+                aria-label={isInspected ? `Close inspector for ${comment.id}` : `Inspect comment ${comment.id}`}
+              >
+                <IconEye size={14} />
+                <span>{isInspected ? 'Inspecting' : 'Inspect'}</span>
+              </TactileButton>
+
               {comment.modelLabel && (
                 <TactileButton
                   variant="secondary"

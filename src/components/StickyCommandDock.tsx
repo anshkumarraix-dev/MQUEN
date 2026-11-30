@@ -64,6 +64,7 @@ export const StickyCommandDock: React.FC<StickyCommandDockProps> = ({
   const [healthOpen, setHealthOpen] = useState(false);
   const [configDismissed, setConfigDismissed] = useState(false);
   const healthRef = useRef<HTMLDivElement | null>(null);
+  const healthBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useMotionValueEvent(scrollY, 'change', (latest) => {
     const nextCompact = latest > 40;
@@ -77,8 +78,20 @@ export const StickyCommandDock: React.FC<StickyCommandDockProps> = ({
         setHealthOpen(false);
       }
     };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setHealthOpen(false);
+        healthBtnRef.current?.focus();
+      }
+    };
     document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
   }, [healthOpen]);
 
   const headerBg = useTransform(
@@ -142,6 +155,7 @@ export const StickyCommandDock: React.FC<StickyCommandDockProps> = ({
         {hasHealthIssue && (
           <div ref={healthRef} className="system-health-wrap">
             <button
+              ref={healthBtnRef}
               type="button"
               className="system-health-pill"
               aria-expanded={healthOpen}

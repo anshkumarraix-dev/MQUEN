@@ -6,6 +6,7 @@ import {
   routeToInferenceMode,
   hasLocalLanguageModelSupport
 } from './moderation';
+import { validateAppCheckEnv } from './appCheck';
 
 describe('Moderation module', () => {
   afterEach(() => {
@@ -51,6 +52,42 @@ describe('Moderation module', () => {
       vi.stubGlobal('window', undefined);
 
       expect(hasLocalLanguageModelSupport()).toBe(false);
+    });
+  });
+
+  describe('validateAppCheckEnv()', () => {
+    it('excludes debug token in production mode even when provided', () => {
+      const result = validateAppCheckEnv(
+        {
+          VITE_RECAPTCHA_SITE_KEY: '6LeTestSiteKey123456',
+          VITE_FIREBASE_APPCHECK_DEBUG_TOKEN: 'test-dev-token-only'
+        },
+        false
+      );
+
+      expect(result.valid).toBe(true);
+      expect(result.siteKey).toBe('6LeTestSiteKey123456');
+      expect(result.debugToken).toBeUndefined();
+    });
+
+    it('rejects missing site key in production', () => {
+      const result = validateAppCheckEnv({}, false);
+
+      expect(result.valid).toBe(false);
+      expect(result.errorMessage).toContain('VITE_RECAPTCHA_SITE_KEY');
+    });
+
+    it('reads debug token only in development mode', () => {
+      const result = validateAppCheckEnv(
+        {
+          VITE_RECAPTCHA_SITE_KEY: '6LeTestSiteKey123456',
+          VITE_FIREBASE_APPCHECK_DEBUG_TOKEN: 'true'
+        },
+        true
+      );
+
+      expect(result.valid).toBe(true);
+      expect(result.debugToken).toBe(true);
     });
   });
 });
