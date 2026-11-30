@@ -288,6 +288,38 @@ describe('ModerationQueue', () => {
       expect(comment?.status).not.toBe('queued');
     });
 
+    it('mergeCommentFields merges only named fields and never overwrites status or humanLabel (1.3)', () => {
+      const queue = new ModerationQueue();
+      queue.addComments([createMockComment('merge-1', 'Test comment text')]);
+
+      // Human makes a decision to approve with humanLabel 'ok'
+      queue.makeHumanDecision('merge-1', 'approved', 'ok');
+      expect(queue.getComment('merge-1')?.status).toBe('approved');
+      expect(queue.getComment('merge-1')?.humanLabel).toBe('ok');
+
+      // Late Explain or Cloud check result arrives and calls mergeCommentFields
+      const merged = queue.mergeCommentFields('merge-1', {
+        explanation: 'Detailed explanation text (Cloud, 120ms)',
+        modelLabel: 'insult',
+        source: 'in_cloud',
+        latencyMs: 120,
+        routeReason: 'Re-checked in cloud on demand'
+      });
+
+      expect(merged).toBeDefined();
+      // Status and humanLabel MUST remain approved and ok!
+      expect(merged?.status).toBe('approved');
+      expect(merged?.humanLabel).toBe('ok');
+      expect(merged?.explanation).toBe('Detailed explanation text (Cloud, 120ms)');
+      expect(merged?.modelLabel).toBe('insult');
+      expect(merged?.source).toBe('in_cloud');
+
+      // Test deleted comment / clear queue
+      queue.clearAll();
+      const afterClear = queue.mergeCommentFields('merge-1', { explanation: 'late' });
+      expect(afterClear).toBeUndefined();
+    });
+
     it('relabeling a queued comment does not leave it in running status after inference', async () => {
       const mockClassifier = vi.fn().mockImplementation(async () => {
         await new Promise((r) => setTimeout(r, 40));

@@ -138,6 +138,34 @@ export class ModerationQueue {
     this.notifyQueueChange();
   }
 
+  /**
+   * Section 1.3: Merges only named fields into the current comment (explanation only;
+   * or modelLabel, source, latency, routeReason, errorCode) and NEVER touches status or humanLabel.
+   * Does nothing if the comment was deleted or queue was cleared.
+   */
+  public mergeCommentFields(
+    id: string,
+    fields: Partial<Pick<Comment, 'explanation' | 'modelLabel' | 'source' | 'latencyMs' | 'routeReason' | 'errorCode'>>
+  ): Comment | undefined {
+    const current = this.comments.get(id);
+    if (!current) {
+      return undefined;
+    }
+
+    const merged: Comment = {
+      ...current,
+      ...fields,
+      // Strictly guarantee that status and humanLabel are never overwritten by late results
+      status: current.status,
+      humanLabel: current.humanLabel
+    };
+
+    this.comments.set(id, merged);
+    if (this.onCommentUpdated) this.onCommentUpdated(merged);
+    this.notifyQueueChange();
+    return merged;
+  }
+
   public getComments(): Comment[] {
     return Array.from(this.comments.values());
   }

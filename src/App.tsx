@@ -477,6 +477,12 @@ export function App() {
 
   // On-demand Explanation
   const handleExplain = async (comment: Comment) => {
+    // Section 1.8: If no local model and consent is off, show unavailable without saving
+    if (!hasLocalSupport && !hasConsented) {
+      showToast('warning', 'Explanation unavailable: on-device model is not supported and Cloud Consent is off.');
+      return;
+    }
+
     setExplainingIds((prev) => ({ ...prev, [comment.id]: true }));
     try {
       const res = await explainComment(
@@ -486,13 +492,23 @@ export function App() {
         comment.route || 'prefer_device',
         hasConsented
       );
-      const updated: Comment = {
-        ...comment,
-        explanation: `${res.sentence} (${res.source === 'on_device' ? 'Local' : 'Cloud'}, ${res.latencyMs}ms)`
-      };
-      await saveComment(updated);
-      queueRef.current?.updateComment(updated);
-      setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+
+      // Section 1.3: Re-check consent upon return
+      if (res.source === 'in_cloud' && !hasConsented) {
+        showToast('error', 'Cloud consent was revoked while explanation was running. Result discarded.');
+        return;
+      }
+
+      // Section 1.3: Merge ONLY explanation field into current comment - never touch status or human decision
+      const explanationText = `${res.sentence} (${res.source === 'on_device' ? 'Local' : 'Cloud'}, ${res.latencyMs}ms)`;
+      const merged = queueRef.current?.mergeCommentFields(comment.id, {
+        explanation: explanationText
+      });
+
+      if (merged) {
+        await saveComment(merged);
+        setComments((prev) => prev.map((c) => (c.id === merged.id ? merged : c)));
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast('error', `Explanation failed: ${msg}`);
@@ -516,16 +532,25 @@ export function App() {
     setCheckingCloudIds((prev) => ({ ...prev, [comment.id]: true }));
     try {
       const res = await classifyComment(comment.text, 'only_cloud', rulesRef.current, hasConsented);
-      const updated: Comment = {
-        ...comment,
+
+      // Section 1.3: Re-check consent upon return
+      if (!hasConsented) {
+        showToast('error', 'Cloud consent was revoked while cloud check was in flight. Result discarded.');
+        return;
+      }
+
+      // Section 1.3: Merge only classification fields into current comment - never touch status or human decision
+      const merged = queueRef.current?.mergeCommentFields(comment.id, {
         modelLabel: res.label,
         source: res.source,
         latencyMs: res.latencyMs,
         routeReason: 'Re-checked in cloud on demand'
-      };
-      await saveComment(updated);
-      queueRef.current?.updateComment(updated);
-      setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      });
+
+      if (merged) {
+        await saveComment(merged);
+        setComments((prev) => prev.map((c) => (c.id === merged.id ? merged : c)));
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast('error', `Cloud verification failed: ${msg}`);
