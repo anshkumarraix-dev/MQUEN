@@ -878,7 +878,7 @@ export function App() {
 
       <main id="main-content" tabIndex={-1}>
         {currentView === 'eval' ? (
-          <EvalPage onBackToQueue={() => setCurrentView('queue')} />
+          <EvalPage onBackToQueue={() => setCurrentView('queue')} hasConsented={hasConsented} />
         ) : (
           <>
             <ToastBanner toast={toast} onDismiss={() => setToast(null)} />

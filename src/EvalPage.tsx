@@ -18,7 +18,7 @@ import { IconCopy, IconDownload, IconPlay } from './components/Icons';
 import rawCsv from '../eval/comments.csv?raw';
 import rawRules from '../eval/rules.txt?raw';
 
-export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueue }) => {
+export const EvalPage: React.FC<{ onBackToQueue: () => void; hasConsented: boolean }> = ({ onBackToQueue, hasConsented }) => {
   const [items, setItems] = useState<EvalItem[]>([]);
   const [rules, setRules] = useState<string[]>([]);
   const [selectedSplit, setSelectedSplit] = useState<'tune' | 'test' | 'all'>('test');
@@ -65,8 +65,11 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
     return item.split === selectedSplit;
   });
 
+  const needsCloudConsent = mode !== InferenceMode.ONLY_ON_DEVICE && !hasConsented;
+
   const runBenchmark = async () => {
     if (filteredItems.length === 0) return;
+    if (needsCloudConsent) return; // blocked by UI, but guard anyway
 
     setIsRunning(true);
     setReport(null);
@@ -89,7 +92,7 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
       if (mode === InferenceMode.ONLY_ON_DEVICE) route = 'only_device';
       if (mode === InferenceMode.ONLY_IN_CLOUD) route = 'only_cloud';
 
-      const consentAllowed = mode !== InferenceMode.ONLY_ON_DEVICE;
+      const consentAllowed = hasConsented;
 
       try {
         const res = await classifyComment(item.text, route, rules, consentAllowed);
