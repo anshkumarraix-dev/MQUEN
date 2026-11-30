@@ -43,7 +43,12 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
   const [avgLatencyMs, setAvgLatencyMs] = useState<number>(8000);
 
   const isCancelledRef = useRef<boolean>(false);
+  // True only when *rehearsal itself* paused the queue (wasPausedRef records
+  // the queue's pre-rehearsal state; rehearsalDidPauseRef records whether we
+  // called queue.pause() at all). Close / Discard must only resume the queue
+  // if rehearsal was the one that paused it.
   const wasPausedRef = useRef<boolean>(false);
+  const rehearsalDidPauseRef = useRef<boolean>(false);
 
   // Initialize draft rules and candidate cases when modal opens
   useEffect(() => {
@@ -53,6 +58,7 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
       setIsRunning(false);
       setCurrentIndex(0);
       isCancelledRef.current = false;
+      rehearsalDidPauseRef.current = false;
 
       const { cases: selected, skippedNonEligibleCount } = selectCases(
         comments,
@@ -64,11 +70,12 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
     }
   }, [isOpen, comments, currentRules, currentRulesVersion]);
 
-  // Clean up on unmount or close
+  // Clean up on unmount: only resume if rehearsal paused the queue AND it was
+  // not already paused by the user before we started.
   useEffect(() => {
     return () => {
       isCancelledRef.current = true;
-      if (wasPausedRef.current === false && queue) {
+      if (rehearsalDidPauseRef.current && !wasPausedRef.current && queue) {
         queue.resume();
       }
     };
@@ -103,7 +110,7 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
   const handleCancelRehearsal = () => {
     isCancelledRef.current = true;
     setIsRunning(false);
-    if (!wasPausedRef.current && queue) {
+    if (rehearsalDidPauseRef.current && !wasPausedRef.current && queue) {
       queue.resume();
     }
   };
@@ -115,6 +122,7 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
 
     // 1. Pause queue and record previous pause state
     wasPausedRef.current = queue.isQueuePaused();
+    rehearsalDidPauseRef.current = true;
     queue.pause();
 
     // 2. Refresh selected cases
@@ -182,7 +190,7 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
     setIsRunning(false);
 
     // 3. Restore queue pause state
-    if (!wasPausedRef.current) {
+    if (rehearsalDidPauseRef.current && !wasPausedRef.current) {
       queue.resume();
     }
   };
@@ -194,7 +202,7 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
 
   const handleDiscard = () => {
     isCancelledRef.current = true;
-    if (!wasPausedRef.current && queue) {
+    if (rehearsalDidPauseRef.current && !wasPausedRef.current && queue) {
       queue.resume();
     }
     onClose();

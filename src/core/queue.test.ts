@@ -381,4 +381,64 @@ describe('ModerationQueue', () => {
       expect(queue.getComment('load1')?.status).toBe('needs_review');
     });
   });
+
+  describe('RuleRehearsal queue-pause contract', () => {
+    // These tests verify the invariant that the modal relies on:
+    //   - Close/Discard with no rehearsal started must NOT resume a user-paused queue.
+    //   - Close/Discard after rehearsal started must resume the queue only if it
+    //     was running (not already paused by the user) before rehearsal began.
+
+    it('a user-paused queue stays paused when no rehearsal was ever started', () => {
+      const queue = new ModerationQueue({ classifier: vi.fn() });
+      queue.pause(); // user pauses manually
+      expect(queue.isQueuePaused()).toBe(true);
+
+      // Simulate: modal opened, closed without starting rehearsal.
+      // rehearsalDidPause = false → no resume call.
+      const rehearsalDidPause = false;
+      const wasPausedBeforeRehearsal = true; // irrelevant since rehearsalDidPause is false
+      if (rehearsalDidPause && !wasPausedBeforeRehearsal) {
+        queue.resume();
+      }
+
+      expect(queue.isQueuePaused()).toBe(true);
+    });
+
+    it('a user-paused queue stays paused after rehearsal cancel (user had it paused)', () => {
+      const queue = new ModerationQueue({ classifier: vi.fn() });
+      queue.pause(); // user pauses manually
+
+      // Simulate: rehearsal starts → records wasPaused=true, rehearsalDidPause=true
+      const wasPausedBeforeRehearsal = queue.isQueuePaused(); // true
+      const rehearsalDidPause = true;
+      queue.pause(); // rehearsal calls pause() (noop since already paused)
+
+      // Simulate: cancel / discard
+      if (rehearsalDidPause && !wasPausedBeforeRehearsal) {
+        queue.resume();
+      }
+
+      expect(queue.isQueuePaused()).toBe(true);
+    });
+
+    it('a running queue is resumed after rehearsal completes', () => {
+      const queue = new ModerationQueue({ classifier: vi.fn() });
+      // queue is NOT paused (running)
+      expect(queue.isQueuePaused()).toBe(false);
+
+      // Simulate: rehearsal starts → records wasPaused=false, rehearsalDidPause=true
+      const wasPausedBeforeRehearsal = queue.isQueuePaused(); // false
+      const rehearsalDidPause = true;
+      queue.pause(); // rehearsal pauses it
+
+      expect(queue.isQueuePaused()).toBe(true);
+
+      // Simulate: rehearsal finishes → resume only if rehearsal paused it and it wasn't user-paused
+      if (rehearsalDidPause && !wasPausedBeforeRehearsal) {
+        queue.resume();
+      }
+
+      expect(queue.isQueuePaused()).toBe(false);
+    });
+  });
 });

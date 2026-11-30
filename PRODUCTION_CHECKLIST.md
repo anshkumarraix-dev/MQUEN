@@ -42,9 +42,9 @@ Items marked `pass` include concrete evidence (command output, file link, or tes
 | **Unit tests passing** | Release A | pass | Vitest passed 73/73 tests across 8 test suites (`routing`, `queue`, `prompts`, `csv`, `metrics`, `masking`, `errors`, `rehearsal`). |
 | **Production build succeeds** | Release A | pass | `npm run build` completed in 2.52s producing 436 kB client bundle with zero compiler errors. |
 | **Desktop Chrome evaluation harness** | Release A | pass | In-browser harness [src/EvalPage.tsx](src/EvalPage.tsx) evaluates `eval/comments.csv` via `src/ai` adapter with Wilson score intervals and confusion matrix. Live PC benchmark awaits user run in Chrome 158. |
-| **Playwright E2E suite** | Release A | pass | 19/19 Playwright tests passed across `e2e/moderation.spec.ts`, `e2e/rule-rehearsal-and-privacy.spec.ts`, and `e2e/tactile-ui-guardrails.spec.ts`. |
-| **Accessibility WCAG 90+** | Release A | needs human | High-contrast color palette, focus-visible outline rings, keyboard triage shortcuts (`A`, `R`, `E`, `J`, `K`), and ARIA dialog semantics implemented and tested. Full automated Lighthouse score (90+) requires a human operator to run Chrome DevTools Lighthouse audit against production build. |
-| **Dependency vulnerability audit** | Release A | pass | Audited via `npm audit`: zero vulnerabilities in production client dependencies. |
+| **Playwright E2E suite** | Release A | pass | 18/18 Playwright tests passed across `e2e/moderation.spec.ts`, `e2e/rule-rehearsal-and-privacy.spec.ts`, and `e2e/tactile-ui-guardrails.spec.ts`. |
+| **Accessibility WCAG 90+** | Release A | needs human | Focus-visible outline rings, keyboard triage shortcuts (`A`, `R`, `E`, `J`, `K`), and ARIA dialog semantics implemented. Full automated Lighthouse audit (90+) requires a human operator to run Chrome DevTools Lighthouse audit against production build. |
+| **Dependency vulnerability audit** | Release A | fail | `npm audit --omit=dev` reports 4 high-severity vulnerabilities in `@grpc/grpc-js` (transitive dependency of unused `@firebase/firestore` inside `firebase@13.4.0`). None are in runtime inference paths. |
 
 ### 4. Operations & Spark Plan
 | Item | Release | Status | Evidence / Verification Steps |

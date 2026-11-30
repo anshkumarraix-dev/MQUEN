@@ -59,5 +59,9 @@ describe('Error Mapping & Next-Steps', () => {
   it('distinguishes App Check 403 from API key 403 (1.7)', () => {
     const appCheckErr = mapErrorToAppError(new Error('HTTP 403: App Check token invalid or rejected by attestation'));
     expect(appCheckErr.code).toBe('app_check_failed');
+
+    // "app check" with a space (no underscore) must also map to app_check_failed, not cloud_config
+    const appCheckSpaceErr = mapErrorToAppError(new Error('Firebase App Check token is invalid'));
+    expect(appCheckSpaceErr.code).toBe('app_check_failed');
   });
 });

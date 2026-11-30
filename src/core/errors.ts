@@ -108,7 +108,7 @@ export function mapErrorToAppError(error: unknown): AppErrorDetails {
   if (msg.includes('config_missing') || msg.includes('missing api key') || msg.includes('missing project id')) {
     return APP_ERRORS.config_missing;
   }
-  if (msg.includes('app_check') || msg.includes('appcheck') || msg.includes('attestation')) {
+  if (msg.includes('app_check') || msg.includes('appcheck') || msg.includes('app check') || msg.includes('attestation')) {
     return APP_ERRORS.app_check_failed;
   }
   if (

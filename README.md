@@ -7,7 +7,7 @@
 
 > **#BuildHybridAI 2026 Hackathon Project (Web / Chrome Track)**  
 > **Live Web Demo**: [https://mquen-ark10e07.web.app](https://mquen-ark10e07.web.app)  
-> MQuen Local is an offline-capable (in-memory and IndexedDB local processing without network connectivity; no Service Worker) in-browser hybrid comment moderation queue. It evaluates short English-script comments directly on-device using Chrome's built-in **Gemma 4** model via the Prompt API CPU backend, routes complex or non-Latin text to Google's cloud **Gemini 3.5 Flash Lite** model via **Firebase AI Logic**, and guarantees that **a human moderator makes 100% of final moderation decisions**.
+> MQuen Local is an in-browser hybrid comment moderation queue. It evaluates short English-script comments directly on-device using Chrome's built-in **Gemma 4** model via the Prompt API CPU backend, routes complex or non-Latin text to Google's cloud **Gemini 3.5 Flash Lite** model via **Firebase AI Logic**, and guarantees that **a human moderator makes 100% of final moderation decisions**.
 
 ---
 
@@ -70,7 +70,7 @@ flowchart TD
 - `src/core`: Zero Firebase, React, or browser imports. Pure TypeScript containing routing logic, PII masking, system prompts, error mappings, formula injection sanitization, queue algorithms, rule rehearsal, and Wilson score metrics.
 - `src/ai`: The single adapter interacting with `firebase/ai`. Integrates Firebase AI Logic, App Check, and model parameter configuration with strict consent guarding.
 - `src/store`: Native IndexedDB persistent store with automatic restart recovery (`running` $\rightarrow$ `queued`).
-- `src/components` & `src/App.tsx`: High-contrast, tactile React interface with accessible dialogs (`RuleRehearsalModal`, `AddCommentsModal`, `CloudConsentModal`), queue filters, ink ripples, and keyboard triage shortcuts (`A` / `R` / `E` / `J` / `K`). Contrast checks verified against WCAG ratios for all interactive badges and dark surfaces (full automated Lighthouse audit pending human run in Chrome DevTools).
+- `src/components` & `src/App.tsx`: Tactile React interface with accessible dialogs (`RuleRehearsalModal`, `AddCommentsModal`, `CloudConsentModal`), queue filters, ink ripples, and keyboard triage shortcuts (`A` / `R` / `E` / `J` / `K`).
 
 ### Rule Rehearsal (Simulate Before Enforcing)
 Inspired by research on community rule moderation sandboxes (e.g., ModSandbox, EDICT), MQuen Local provides **Rule Rehearsal**:
@@ -110,6 +110,13 @@ npm install
 
 # Setup environment variables
 cp .env.example .env.local
+# Edit .env.local and fill in your Firebase project credentials.
+#
+# VITE_FIREBASE_APPCHECK_DEBUG_TOKEN is optional (local dev only).
+# Leave it empty for production. If you need App Check to pass locally
+# without a reCAPTCHA interaction, register a debug token in Firebase Console
+# (App Check → Apps → Manage debug tokens) and paste it here.
+# Never commit a real value to source control.
 
 # Launch development server
 npm run dev
@@ -119,7 +126,7 @@ Open [http://localhost:5173](http://localhost:5173) in your Chrome browser.
 ### Step 3.3: Interactive Moderation Walkthrough
 1. **Load Test Dataset**: Click **"+ Load 20 Synthetic Samples"** in the top action bar. The queue immediately populates with 20 mild synthetic test comments spanning all 5 moderation categories.
 2. **Add or Import Comments**: Click **"+ Add / Import Comments"** to paste custom text lines or upload a `.txt` or `.csv` file.
-3. **Serial Processing**: Notice the queue executes serially (1 at a time). An active progress bar displays elapsed time, ETA, and progress.
+3. **Serial Processing**: Notice the queue executes serially (1 at a time). An active progress bar displays queue progress ({completed}/{total}, percentage) and estimated time remaining (ETA).
 4. **Review Suggestions**: Comments receive suggested labels (`ok`, `spam`, `insult`, `rule_break`, `unsure`) along with latency and inference source tags (`on_device` or `in_cloud`).
 5. **Actionable Error Details**: If a cloud call fails or a browser lacks local model support, cards display the exact error code, reason, and actionable next steps.
 6. **On-Demand Explanation**: Click **"💬 Explain"** on any processed comment to generate an on-demand, under-25-word rationale. Explanations persist across human decisions.

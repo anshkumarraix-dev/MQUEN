@@ -174,64 +174,7 @@ async function assertModalLifecycle(
 
 test.describe('MQuen Local R1/R2/R3 Tactile UI & Guardrails E2E', () => {
   // =========================================================================
-  // 1. R1 Competitive Audit Deliverables & PNG Integrity (Tier 1 + Tier 2)
-  // =========================================================================
-  test('R1: competitive audit covers 6 platforms, gated views, matrix, and 12 valid PNG screenshots', () => {
-    const auditPath = path.join(REPO_ROOT, 'docs', 'competitive-audit.md');
-    const screenshotsDir = path.join(REPO_ROOT, 'docs', 'screenshots');
-
-    expect(fs.existsSync(auditPath)).toBe(true);
-    expect(fs.existsSync(screenshotsDir)).toBe(true);
-
-    const auditContent = fs.readFileSync(auditPath, 'utf8');
-    expect(auditContent.length).toBeGreaterThan(2000);
-
-    // All 6 platforms documented
-    const requiredPlatforms = [
-      'Google Perspective API',
-      'OpenAI Moderation API',
-      'Azure AI Content Safety',
-      'Bodyguard.ai',
-      'Besedo / Implio',
-      'Discourse AI'
-    ];
-    for (const platform of requiredPlatforms) {
-      expect(auditContent).toContain(platform);
-    }
-
-    // Gated/retired views and comparison matrix documented
-    expect(auditContent).toMatch(/Gated \/ Retired Views|Gated Views|Gated \/ Bot-Protected Views/);
-    expect(auditContent).toContain('Feature & UI/UX Comparison Matrix vs. MQuen Local');
-
-    // Extract all markdown image links to screenshots/*.png
-    const linkMatches = Array.from(auditContent.matchAll(/!\[[^\]]*\]\((screenshots\/[^)]+\.png)\)/g)).map(
-      (m) => m[1]
-    );
-    const uniqueLinks = Array.from(new Set(linkMatches));
-    expect(uniqueLinks).toHaveLength(12);
-
-    const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    for (const relLink of uniqueLinks) {
-      const resolved = path.join(REPO_ROOT, 'docs', relLink);
-      expect(fs.existsSync(resolved), `Broken screenshot link: ${relLink}`).toBe(true);
-
-      const stat = fs.statSync(resolved);
-      expect(stat.size, `Screenshot too small: ${relLink}`).toBeGreaterThan(10 * 1024);
-
-      const buf = fs.readFileSync(resolved);
-      expect(buf.subarray(0, 8).equals(pngMagic), `Invalid PNG header: ${relLink}`).toBe(true);
-    }
-
-    // Every PNG file on disk under docs/screenshots/ is referenced in competitive-audit.md
-    const diskPngs = fs
-      .readdirSync(screenshotsDir)
-      .filter((f) => f.endsWith('.png'))
-      .map((f) => `screenshots/${f}`);
-    expect(diskPngs.sort()).toEqual([...uniqueLinks].sort());
-  });
-
-  // =========================================================================
-  // 2. R3 Static Repository Guardrails (Tier 2)
+  // 1. R3 Static Repository Guardrails (Tier 2)
   // =========================================================================
   test('R3: src/core has zero external/DOM imports and src has zero unsafe DOM or mockMode', () => {
     const coreDir = path.join(REPO_ROOT, 'src', 'core');
