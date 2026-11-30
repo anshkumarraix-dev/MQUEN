@@ -1,7 +1,7 @@
 # Competitive Browser Audit & UI/UX Upgrade Report: MQuen Local
 
 **Date:** 2026-11-30  
-**Target Application:** MQuen Local (`c:\Users\Lenovo\Downloads\MQUEN`)  
+**Target Application:** MQuen Local (`./`)  
 **Browser Environment:** Playwright Chromium (`1440x900` desktop viewport)  
 **Scope:** Live browser reconnaissance and visual capture across six content moderation platforms, direct feature and UI/UX comparison against MQuen Local's current codebase (`src/App.tsx`, `src/EvalPage.tsx`, `src/index.css`, `src/core/`, `src/ai/`, `src/store/`), and prioritized Milestone 2 recommendations aligned with `/antislop` and `AGENTS.md`.
 

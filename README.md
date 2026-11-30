@@ -7,7 +7,7 @@
 
 > **#BuildHybridAI 2026 Hackathon Project (Web / Chrome Track)**  
 > **Live Web Demo**: [https://mquen-ark10e07.web.app](https://mquen-ark10e07.web.app)  
-> MQuen Local is an offline-capable, in-browser hybrid comment moderation queue. It evaluates short English-script comments directly on-device using Chrome's built-in **Gemma 4** model via the Prompt API CPU backend, routes complex or non-Latin text to Google's cloud **Gemini 3.5 Flash Lite** model via **Firebase AI Logic**, and guarantees that **a human moderator makes 100% of final moderation decisions**.
+> MQuen Local is an offline-capable (in-memory and IndexedDB local processing without network connectivity; no Service Worker) in-browser hybrid comment moderation queue. It evaluates short English-script comments directly on-device using Chrome's built-in **Gemma 4** model via the Prompt API CPU backend, routes complex or non-Latin text to Google's cloud **Gemini 3.5 Flash Lite** model via **Firebase AI Logic**, and guarantees that **a human moderator makes 100% of final moderation decisions**.
 
 ---
 
@@ -67,10 +67,19 @@ flowchart TD
 ```
 
 ### Architectural Boundaries
-- `src/core`: Zero Firebase, React, or browser imports. Pure TypeScript containing routing logic, PII masking, system prompts, error mappings, formula injection sanitization, queue algorithms, and Wilson score metrics.
+- `src/core`: Zero Firebase, React, or browser imports. Pure TypeScript containing routing logic, PII masking, system prompts, error mappings, formula injection sanitization, queue algorithms, rule rehearsal, and Wilson score metrics.
 - `src/ai`: The single adapter interacting with `firebase/ai`. Integrates Firebase AI Logic, App Check, and model parameter configuration with strict consent guarding.
 - `src/store`: Native IndexedDB persistent store with automatic restart recovery (`running` $\rightarrow$ `queued`).
-- `src/ui`: High-contrast, WCAG 2.1 AA accessible React interface.
+- `src/components` & `src/App.tsx`: High-contrast, tactile React interface with accessible dialogs (`RuleRehearsalModal`, `AddCommentsModal`, `CloudConsentModal`), queue filters, ink ripples, and keyboard triage shortcuts (`A` / `R` / `E` / `J` / `K`). Contrast checks verified against WCAG ratios for all interactive badges and dark surfaces (full automated Lighthouse audit pending human run in Chrome DevTools).
+
+### Rule Rehearsal (Simulate Before Enforcing)
+Inspired by research on community rule moderation sandboxes (e.g., ModSandbox, EDICT), MQuen Local provides **Rule Rehearsal**:
+- **Zero Cloud Leak**: Rehearsal simulates draft rules against past moderation decisions strictly on-device using local Gemma 4 (`only_device` mode with consent explicitly locked to `false`). Zero text ever leaves the machine.
+- **Empirical Impact Assessment**: Calculates predicted approvals, predicted removals, and flagged violations against the moderator's actual historical decisions (`approved` vs. `removed`).
+- **Moderator Agency**: Prevents unintended over-moderation and community friction before draft rules are published. Tested on an Intel Core i5-1235U with 8 GB RAM on Windows 11 with Chrome 158+ Prompt API flags.
+
+### Firebase App Check Disclosure
+Firebase App Check (via reCAPTCHA Enterprise) initializes with the Firebase App to protect backend resources. The reCAPTCHA script contacts Google servers for browser attestation on page load even when Cloud Consent is toggled OFF. **Crucially, zero comment text, moderation payloads, or user inputs are ever sent during App Check attestation.** All comment classification and explanation requests strictly enforce the user's explicit Cloud Consent switch before initiating any network request to Google Cloud endpoints.
 
 ---
 
@@ -185,7 +194,9 @@ Because on-device Chrome Built-in AI execution depends on local browser capabili
 
 ### AI Assistance Disclosure
 In accordance with contest submission rules, this project utilized AI development assistance:
-- **Google Antigravity & Gemini 2.5**: Used as an AI development environment for code scaffolding, automated testing assistance, and architectural review.
+- **Google Antigravity IDE**: AI-assisted development workspace used for orchestration and execution.
+- **Google Gemini 3.8 Flash**: Primary model used for code implementation, test writing, refactoring, and lint/typecheck resolution.
+- **Anthropic Claude (Opus & Sonnet)**: Secondary models consulted for architectural planning, security threat modeling, edge case analysis, and adversarial review.
 
 ### What Was Built During the Contest
 The entire application was designed, engineered, and verified during the #BuildHybridAI 2026 hackathon:

@@ -793,6 +793,7 @@ test.describe('MQuen Local R1/R2/R3 Tactile UI & Guardrails E2E', () => {
     await expect(firstFocusedCard.locator('.comment-explanation-box')).toContainText('Reason:', {
       timeout: 15000
     });
+    await expect(firstFocusedCard.getByRole('button', { name: 'Explain' })).toBeEnabled();
 
     await page.keyboard.press('a');
     await expect(page.locator('.comment-card', { hasText: 'Keyboard triage target one' })).toContainText(
