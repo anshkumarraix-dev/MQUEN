@@ -9,6 +9,7 @@ import {
 } from './ai/moderation';
 import { Comment, Label } from './core/types';
 import { ModerationQueue } from './core/queue';
+import { cloudConsent } from './core/consent';
 import { createSyntheticComments } from './core/syntheticSamples';
 import { getAllComments, saveComment, saveComments, clearAllComments } from './store/db';
 import { exportCommentsToCsv, parseCommentsCsv, validateImportPayload } from './core/csv';
@@ -145,6 +146,11 @@ export function App() {
 
   const hasLocalSupport = hasLocalLanguageModelSupport();
 
+  const updateCloudConsent = (next: boolean) => {
+    cloudConsent.setConsent(next);
+    setHasConsented(next);
+  };
+
   const showToast = (tone: ToastItem['tone'], message: string) => {
     setToast({ id: `${Date.now()}-${Math.random()}`, tone, message });
   };
@@ -229,10 +235,11 @@ export function App() {
 
   // Initialize Queue and load from IndexedDB
   useEffect(() => {
+    cloudConsent.setConsent(false);
     const validation = validateFirebaseConfig();
     setConfigStatus({
       valid: validation.valid,
-      missingKeys: validation.missingKeys
+      missingKeys: [...validation.missingKeys, ...validation.invalidKeys]
     });
 
     const handleOnline = () => {
@@ -248,15 +255,22 @@ export function App() {
     window.addEventListener('offline', handleOffline);
 
     const queue = new ModerationQueue({
-      classifier: async (comment, route, consented, activeRules) => {
+      consentManager: cloudConsent,
+      classifier: async (comment, route, consented, activeRules, options) => {
         try {
-          const res = await classifyComment(comment.text, route, activeRules, consented);
+          const res = await classifyComment(comment.text, route, activeRules, consented, {
+            signal: options?.signal,
+            isConsented: options?.isConsented ?? (() => cloudConsent.hasConsented())
+          });
           return {
             modelLabel: res.label,
             source: res.source,
             latencyMs: res.latencyMs
           };
         } catch (err: unknown) {
+          if (options?.signal?.aborted) {
+            throw err;
+          }
           const mapped = mapErrorToAppError(err);
           return {
             modelLabel: 'invalid',
@@ -268,7 +282,7 @@ export function App() {
       },
       initialContext: {
         isOnline: navigator.onLine,
-        hasConsented,
+        hasConsented: false,
         rules,
         rulesVersion
       },
@@ -297,7 +311,8 @@ export function App() {
 
     return () => {
       isCancelled = true;
-      queue.pause();
+      queue.dispose();
+      cloudConsent.abortAllCloudRequests();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
@@ -576,7 +591,8 @@ export function App() {
 
   // On-demand Explanation
   const handleExplain = async (comment: Comment) => {
-    if (!hasLocalSupport && !hasConsented) {
+    const consentedAtStart = cloudConsent.hasConsented();
+    if (!hasLocalSupport && !consentedAtStart) {
       showToast(
         'warning',
         'Explanation unavailable: on-device model is not supported and Cloud Consent is off.'
@@ -584,6 +600,7 @@ export function App() {
       return;
     }
 
+    const tracked = consentedAtStart ? cloudConsent.trackCloudController() : { controller: new AbortController(), release: () => {} };
     setExplainingIds((prev) => ({ ...prev, [comment.id]: true }));
     try {
       const res = await explainComment(
@@ -591,10 +608,14 @@ export function App() {
         comment.modelLabel || 'ok',
         rulesRef.current,
         comment.route || 'prefer_device',
-        hasConsented
+        cloudConsent.hasConsented(),
+        {
+          signal: tracked.controller.signal,
+          isConsented: () => cloudConsent.hasConsented()
+        }
       );
 
-      if (res.source === 'in_cloud' && !hasConsented) {
+      if (res.source === 'in_cloud' && !cloudConsent.hasConsented()) {
         showToast(
           'error',
           'Cloud consent was revoked while explanation was running. Result discarded.'
@@ -612,16 +633,21 @@ export function App() {
         setComments((prev) => prev.map((c) => (c.id === merged.id ? merged : c)));
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast('error', `Explanation failed: ${msg}`);
+      if (!cloudConsent.hasConsented() && String(err).includes('consent_revoked')) {
+        showToast('info', 'Cloud explanation cancelled after consent revocation.');
+      } else {
+        const mapped = mapErrorToAppError(err);
+        showToast('error', `Explanation failed: ${mapped.message}`);
+      }
     } finally {
+      tracked.release();
       setExplainingIds((prev) => ({ ...prev, [comment.id]: false }));
     }
   };
 
   // Check in Cloud
   const handleCheckInCloud = async (comment: Comment) => {
-    if (!hasConsented) {
+    if (!cloudConsent.hasConsented()) {
       setShowConsentModal(true);
       return;
     }
@@ -631,16 +657,21 @@ export function App() {
       return;
     }
 
+    const tracked = cloudConsent.trackCloudController();
     setCheckingCloudIds((prev) => ({ ...prev, [comment.id]: true }));
     try {
       const res = await classifyComment(
         comment.text,
         'only_cloud',
         rulesRef.current,
-        hasConsented
+        cloudConsent.hasConsented(),
+        {
+          signal: tracked.controller.signal,
+          isConsented: () => cloudConsent.hasConsented()
+        }
       );
 
-      if (!hasConsented) {
+      if (!cloudConsent.hasConsented()) {
         showToast(
           'error',
           'Cloud consent was revoked while cloud check was in flight. Result discarded.'
@@ -660,9 +691,14 @@ export function App() {
         setComments((prev) => prev.map((c) => (c.id === merged.id ? merged : c)));
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      showToast('error', `Cloud verification failed: ${msg}`);
+      if (!cloudConsent.hasConsented() && String(err).includes('consent_revoked')) {
+        showToast('info', 'Cloud check cancelled after consent revocation.');
+      } else {
+        const mapped = mapErrorToAppError(err);
+        showToast('error', `Cloud verification failed: ${mapped.message}`);
+      }
     } finally {
+      tracked.release();
       setCheckingCloudIds((prev) => ({ ...prev, [comment.id]: false }));
     }
   };
@@ -1359,12 +1395,11 @@ export function App() {
               <TactileButton
                 variant="danger"
                 onClick={() => {
-                  setHasConsented(false);
-                  localStorage.setItem('mquen_cloud_consent', 'false');
+                  updateCloudConsent(false);
                   setShowConsentModal(false);
                   showToast(
                     'info',
-                    'Cloud consent revoked. Queued cloud items moved to manual review.'
+                    'Cloud consent revoked. Queued and active cloud items moved to manual review.'
                   );
                 }}
               >
@@ -1374,8 +1409,7 @@ export function App() {
               <TactileButton
                 variant="primary"
                 onClick={() => {
-                  setHasConsented(true);
-                  localStorage.setItem('mquen_cloud_consent', 'true');
+                  updateCloudConsent(true);
                   setShowConsentModal(false);
                   showToast('success', 'Cloud consent enabled for fallback classification.');
                 }}

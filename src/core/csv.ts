@@ -12,8 +12,8 @@ export function sanitizeCsvCell(value: string | number | undefined | null): stri
 
   let str = String(value);
 
-  // Neutralize formula trigger characters
-  if (/^[=+\-@\t\r]/.test(str)) {
+  // Neutralize formula trigger characters even after leading spaces
+  if (/^[ \t\r\n]*[=+\-@\t\r]/.test(str)) {
     str = "'" + str;
   }
 

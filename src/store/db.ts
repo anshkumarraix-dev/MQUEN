@@ -1,4 +1,5 @@
 import { Comment } from '../core/types';
+import { sanitizeStoredComment } from '../core/storage';
 
 const DB_NAME = 'mquen_local_db';
 const DB_VERSION = 1;
@@ -13,6 +14,7 @@ export function openDB(): Promise<IDBDatabase> {
 
   dbPromise = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      dbPromise = null;
       return reject(new Error('IndexedDB is not supported in this environment.'));
     }
 
@@ -35,6 +37,10 @@ export function openDB(): Promise<IDBDatabase> {
         dbPromise = null;
       };
 
+      db.onclose = () => {
+        dbPromise = null;
+      };
+
       resolve(db);
     };
 
@@ -52,8 +58,8 @@ export function openDB(): Promise<IDBDatabase> {
 }
 
 /**
- * Loads all comments from IndexedDB.
- * Guardrail: after reload, any comment in 'running' status is automatically reset to 'queued'.
+ * Loads all comments from IndexedDB, validating schema integrity and recovering
+ * interrupted `'running'` items back to `'queued'` while discarding unrecoverable corrupt rows.
  */
 export async function getAllComments(): Promise<Comment[]> {
   const db = await openDB();
@@ -63,36 +69,35 @@ export async function getAllComments(): Promise<Comment[]> {
     const store = transaction.objectStore(STORE_NAME);
     const request = store.getAll();
 
+    let recoveredComments: Comment[] = [];
+
     request.onsuccess = () => {
-      const rawComments: Comment[] = request.result || [];
-      const recoveredComments: Comment[] = [];
-      const needsUpdate: Comment[] = [];
+      const rawRecords: unknown[] = Array.isArray(request.result) ? request.result : [];
+      recoveredComments = [];
 
-      for (const comment of rawComments) {
-        if (comment.status === 'running') {
-          const recovered: Comment = {
-            ...comment,
-            status: 'queued'
-          };
-          recoveredComments.push(recovered);
-          needsUpdate.push(recovered);
-        } else {
-          recoveredComments.push(comment);
+      for (const raw of rawRecords) {
+        const { comment, modified } = sanitizeStoredComment(raw);
+        if (!comment) {
+          // Best-effort cleanup of corrupt row if it has a valid string primary key
+          if (raw && typeof raw === 'object' && typeof (raw as { id?: unknown }).id === 'string') {
+            store.delete((raw as { id: string }).id);
+          }
+          continue;
+        }
+
+        recoveredComments.push(comment);
+        if (modified) {
+          store.put(comment);
         }
       }
 
-      // Persist recovered status back to DB
-      if (needsUpdate.length > 0) {
-        for (const item of needsUpdate) {
-          store.put(item);
-        }
-      }
-
-      // Sort by creation time descending by default
       recoveredComments.sort((a, b) => b.createdAt - a.createdAt);
-      resolve(recoveredComments);
     };
 
+    transaction.oncomplete = () => resolve(recoveredComments);
+    transaction.onerror = () => {
+      reject(transaction.error || request.error || new Error('Failed to read comments from IndexedDB.'));
+    };
     request.onerror = () => {
       reject(request.error || new Error('Failed to read comments from IndexedDB.'));
     };
@@ -111,7 +116,15 @@ export async function saveComment(comment: Comment): Promise<void> {
       const store = transaction.objectStore(STORE_NAME);
       const request = store.put(comment);
 
-      request.onsuccess = () => resolve();
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => {
+        const error = transaction.error || request.error;
+        if (error && error.name === 'QuotaExceededError') {
+          reject(new Error('IndexedDB storage quota exceeded. Please clear old comments.'));
+        } else {
+          reject(error || new Error('Failed to save comment to IndexedDB.'));
+        }
+      };
       request.onerror = (e) => {
         const error = request.error || (e.target as IDBRequest).error;
         if (error && error.name === 'QuotaExceededError') {
@@ -127,7 +140,7 @@ export async function saveComment(comment: Comment): Promise<void> {
 }
 
 /**
- * Upserts multiple comments in a single transaction.
+ * Upserts multiple comments in a single atomic transaction.
  */
 export async function saveComments(comments: Comment[]): Promise<void> {
   if (comments.length === 0) return;
@@ -168,7 +181,9 @@ export async function deleteComment(id: string): Promise<void> {
     const store = transaction.objectStore(STORE_NAME);
     const request = store.delete(id);
 
-    request.onsuccess = () => resolve();
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () =>
+      reject(transaction.error || request.error || new Error(`Failed to delete comment ${id}`));
     request.onerror = () => reject(request.error || new Error(`Failed to delete comment ${id}`));
   });
 }
@@ -184,7 +199,9 @@ export async function clearAllComments(): Promise<void> {
     const store = transaction.objectStore(STORE_NAME);
     const request = store.clear();
 
-    request.onsuccess = () => resolve();
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () =>
+      reject(transaction.error || request.error || new Error('Failed to clear all comments.'));
     request.onerror = () => reject(request.error || new Error('Failed to clear all comments.'));
   });
 }

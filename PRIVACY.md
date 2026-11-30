@@ -32,29 +32,23 @@ To enable cloud processing, the user must explicitly confirm all three condition
 3. **Geographic Restrictions**: You confirm that you are **not** located in the European Economic Area (EEA), the United Kingdom, or Switzerland (where free-tier model training on user inputs may conflict with GDPR/UK GDPR requirements).
 
 ### 3.2 Instant Revocation
-- Consent can be revoked with a single click at any time via the header status badge.
-- Revoking consent immediately halts all queued cloud processing tasks and falls back to local-only routing or manual review.
+- Cloud consent is **off by default** on every new session and managed via a synchronous `ConsentManager` (`src/core/consent.ts`) shared across the queue, on-demand actions, and evaluation runner.
+- Revoking consent synchronously flips the live consent flag, aborts tracked in-flight cloud `AbortController` requests, halts queued/waiting cloud tasks (moving them to manual review), and discards any late `in_cloud` responses before persistence.
+- **Limitation**: Revocation prevents future requests and discards unpersisted responses, but cannot erase payloads that were already transmitted to an external cloud endpoint before revocation occurred.
 
 ---
 
 ## 4. PII Masking Choke Point
 
-Before any payload (comment text, custom moderator rules, or explanation requests) is dispatched to Firebase AI Logic, it must pass through the centralized masking choke point in `src/core/masking.ts`.
+Before any payload (comment text, custom moderator rules, or explanation requests) is dispatched to Firebase AI Logic, it must pass through the fail-closed centralized masking choke point in `src/core/masking.ts` (`maskCloudPayload`).
 
-### Masking Rules
+### Masking Rules & Documented Limitations
 - **Email Addresses**: Replaced with `[EMAIL]` (e.g. `user@example.com` $\rightarrow$ `[EMAIL]`).
-- **Phone Numbers**: Replaced with `[PHONE]` across standard international, dashed, spaced, and parenthesized formats.
-- **User Handles**: Replaced with `[HANDLE]` (e.g. `@moderator_user` $\rightarrow$ `[HANDLE]`).
-
-```typescript
-// Centralized Choke Point in src/core/masking.ts
-export function maskCloudPayload(text: string): string {
-  let masked = text.replace(EMAIL_REGEX, '[EMAIL]');
-  masked = masked.replace(PHONE_REGEX, '[PHONE]');
-  masked = masked.replace(HANDLE_REGEX, '[HANDLE]');
-  return masked;
-}
-```
+- **User Handles**: Replaced with `[@USER]` (e.g. `@moderator_user` $\rightarrow$ `[@USER]`).
+- **Phone Numbers**: Replaced with `[PHONE]` across single-line Indian (`+91`, `0`-prefixed) and international formats (8–15 digits with `+`/`00` prefix, 10–15 digits otherwise), while preserving IPv4 addresses, ISO dates/timestamps, UUIDs, and version/build numbers.
+- **Credentials & URLs**: URL userinfo (`https://user:pass@host` $\rightarrow$ `https://[CREDENTIAL]@host`), Bearer/API tokens (`[TOKEN]`), and explicit `password=/secret=/otp=` fields (`[SECRET]`).
+- **Street Addresses**: Conservative street-suffix patterns replaced with `[ADDRESS]`.
+- **Regex Limitations**: Regex-based masking is defense-in-depth and cannot guarantee 100% recall across free-form names, obfuscated text, or unstructured context (hence Release A's synthetic-data-only policy). If masking throws, inference fails closed.
 
 ---
 

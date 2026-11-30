@@ -105,7 +105,14 @@ export function mapErrorToAppError(error: unknown): AppErrorDetails {
 
   const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
 
-  if (msg.includes('config_missing') || msg.includes('missing api key') || msg.includes('missing project id')) {
+  if (
+    msg.includes('config_missing') ||
+    msg.includes('firebase configuration is missing') ||
+    msg.includes('firebase_config_missing') ||
+    msg.includes('missing api key') ||
+    msg.includes('missing project id') ||
+    msg.includes('invalid firebase configuration')
+  ) {
     return APP_ERRORS.config_missing;
   }
   if (msg.includes('app_check') || msg.includes('appcheck') || msg.includes('app check') || msg.includes('attestation')) {

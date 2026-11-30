@@ -154,7 +154,8 @@ export const RuleRehearsalModal: React.FC<RuleRehearsalModalProps> = ({
           targetCase.text,
           'only_device',
           draftRules,
-          false
+          false,
+          { isConsented: () => false }
         );
 
         if (isCancelledRef.current) break;

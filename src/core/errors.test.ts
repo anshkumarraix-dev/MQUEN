@@ -64,4 +64,11 @@ describe('Error Mapping & Next-Steps', () => {
     const appCheckSpaceErr = mapErrorToAppError(new Error('Firebase App Check token is invalid'));
     expect(appCheckSpaceErr.code).toBe('app_check_failed');
   });
+
+  it('maps missing Firebase configuration messages cleanly to config_missing', () => {
+    const err = mapErrorToAppError(
+      new Error('Firebase configuration is missing in .env.local: VITE_FIREBASE_API_KEY')
+    );
+    expect(err.code).toBe('config_missing');
+  });
 });

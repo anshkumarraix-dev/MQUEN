@@ -10,12 +10,18 @@ import {
 } from 'firebase/ai';
 import { initAppCheck } from './appCheck';
 import { validateFirebaseConfig } from './config';
-import { parseModerationLabel } from '../core/parser';
+import { parseModerationLabel, sanitizeExplanationOutput } from '../core/parser';
 import { ModelLabel, Route, Source, VALID_LABELS } from '../core/types';
 import { maskCloudPayload } from '../core/masking';
 import { buildClassificationPrompt, buildExplanationPrompt, buildSystemPrompt } from '../core/prompts';
 
 let cachedApp: FirebaseApp | null = null;
+
+export interface AIRequestOptions {
+  signal?: AbortSignal;
+  isConsented?: () => boolean;
+  timeoutMs?: number;
+}
 
 export function getOrInitFirebase(): FirebaseApp {
   if (cachedApp) {
@@ -28,9 +34,8 @@ export function getOrInitFirebase(): FirebaseApp {
 
   const validation = validateFirebaseConfig();
   if (!validation.valid || !validation.config) {
-    throw new Error(
-      `Firebase configuration is missing in .env.local: ${validation.missingKeys.join(', ')}`
-    );
+    const details = [...validation.missingKeys, ...validation.invalidKeys].join(', ');
+    throw new Error(`config_missing: Firebase configuration is missing or invalid (${details}).`);
   }
 
   cachedApp = initializeApp(validation.config);
@@ -40,9 +45,7 @@ export function getOrInitFirebase(): FirebaseApp {
 
 /**
  * Checks whether the browser has the Prompt API / LanguageModel capability on-device.
- * ONLY window.LanguageModel is checked. The legacy window.ai.languageModel path
- * is NOT used by the Firebase AI SDK (13.4+) — accepting it would let the SDK
- * silently fall back to cloud when consent is off. See issue 1.1.
+ * ONLY window.LanguageModel is checked so legacy window.ai paths never trigger silent cloud fallback.
  */
 export function hasLocalLanguageModelSupport(): boolean {
   if (typeof window === 'undefined') return false;
@@ -59,6 +62,45 @@ export function routeToInferenceMode(route: Route): InferenceMode {
     default:
       return InferenceMode.PREFER_ON_DEVICE;
   }
+}
+
+function safeMaskForInference(text: string): string {
+  try {
+    return maskCloudPayload(text);
+  } catch {
+    throw new Error('masking_failed: Failed to mask comment payload before inference.');
+  }
+}
+
+function prepareInferenceGuard(
+  route: Route,
+  hasConsented: boolean,
+  options?: AIRequestOptions
+): {
+  effectiveMode: InferenceMode;
+  isConsentedNow: () => boolean;
+} {
+  const isConsentedNow = options?.isConsented ?? (() => hasConsented);
+  const currentConsent = isConsentedNow();
+
+  if (options?.signal?.aborted) {
+    throw new Error('consent_revoked: Inference request was aborted.');
+  }
+
+  const hasLocal = hasLocalLanguageModelSupport();
+  const effectiveMode = !currentConsent ? InferenceMode.ONLY_ON_DEVICE : routeToInferenceMode(route);
+
+  // Guardrail 1: Never start cloud inference when consent is off
+  if (!currentConsent && route === 'only_cloud') {
+    throw new Error('device_unavailable: Cloud consent is off. Cloud inference is disallowed.');
+  }
+
+  // Guardrail 2: Abort before calling Firebase AI if browser lacks local support and consent is off/on_device
+  if (!hasLocal && (effectiveMode === InferenceMode.ONLY_ON_DEVICE || !currentConsent)) {
+    throw new Error('device_unavailable: On-device LanguageModel is not supported in this browser.');
+  }
+
+  return { effectiveMode, isConsentedNow };
 }
 
 export function getModerationModel(mode: InferenceMode, rules: string[] = []): GenerativeModel {
@@ -103,59 +145,55 @@ export interface ModerationClassificationResult {
 }
 
 /**
- * Classifies a comment using hybrid inference.
- * STRICT PRIVACY GUARANTEE: If hasConsented is false, cloud inference is completely blocked.
- * If the browser lacks local model support and consent is false, throws a clean device_unavailable error.
- * All cloud-capable text is passed through the PII masking choke point.
+ * Classifies a comment using hybrid inference with synchronous consent re-verification,
+ * AbortSignal propagation to Firebase AI SDK, and fail-closed PII masking.
  */
 export async function classifyComment(
   commentText: string,
   route: Route = 'prefer_device',
   rules: string[] = [],
-  hasConsented: boolean = false
+  hasConsented: boolean = false,
+  options?: AIRequestOptions
 ): Promise<ModerationClassificationResult> {
-  const hasLocal = hasLocalLanguageModelSupport();
+  const { effectiveMode, isConsentedNow } = prepareInferenceGuard(route, hasConsented, options);
 
-  // Determine inference mode
-  const effectiveMode = !hasConsented
-    ? InferenceMode.ONLY_ON_DEVICE
-    : routeToInferenceMode(route);
+  // Fail-closed PII masking choke point on both comment text and active rules
+  const processedText = safeMaskForInference(commentText);
+  const processedRules = rules.map(safeMaskForInference);
 
-  // Guardrail 1: If cloud consent is OFF and route demands cloud, abort immediately
-  if (!hasConsented && route === 'only_cloud') {
-    throw new Error('device_unavailable: Cloud consent is off. Cloud inference is disallowed.');
+  // Re-verify consent immediately before network-capable model initialization/invocation
+  if (effectiveMode === InferenceMode.ONLY_IN_CLOUD && !isConsentedNow()) {
+    throw new Error('consent_revoked: Cloud consent was revoked before request start.');
   }
-
-  // Guardrail 2: If mode requires on-device and browser lacks on-device LanguageModel,
-  // abort immediately. Calling Firebase AI would silently fall back to cloud!
-  if (!hasLocal && (effectiveMode === InferenceMode.ONLY_ON_DEVICE || !hasConsented)) {
-    throw new Error('device_unavailable: On-device LanguageModel is not supported in this browser.');
-  }
-
-  // Apply PII masking choke point to protect privacy
-  const processedText = maskCloudPayload(commentText);
-  const processedRules = rules.map(maskCloudPayload);
 
   const model = getModerationModel(effectiveMode, processedRules);
-  const prompt = buildClassificationPrompt(processedText, processedRules);
+  const prompt = buildClassificationPrompt(processedText, processedRules, {
+    // Cloud already receives systemInstruction separately; on-device Prompt API needs system rules in prompt
+    includeSystemPrompt: effectiveMode !== InferenceMode.ONLY_IN_CLOUD
+  });
 
   const startTime = performance.now();
-  const result = await model.generateContent(prompt);
+  const result = await model.generateContent(prompt, {
+    signal: options?.signal,
+    timeout: options?.timeoutMs
+  });
   const latencyMs = Math.round(performance.now() - startTime);
 
   const response = result.response;
-  const rawText = response.text();
-  const label = parseModerationLabel(rawText);
-
   const rawSource = response.inferenceSource;
   const isDeviceSource = rawSource === InferenceSource.ON_DEVICE;
   const isCloudSource = rawSource === InferenceSource.IN_CLOUD;
 
-  // Guardrail 3: Strict verification that no cloud inference occurred if consent is off
-  if (!hasConsented && isCloudSource) {
-    throw new Error('device_unavailable: Cloud inference occurred while Cloud Consent was off.');
+  // Post-response abort & consent re-verification before returning/persisting anything
+  if (options?.signal?.aborted) {
+    throw new Error('consent_revoked: Inference response discarded after cancellation.');
+  }
+  if (!isConsentedNow() && !isDeviceSource) {
+    throw new Error('consent_revoked: Cloud consent is off; cloud inference result discarded.');
   }
 
+  const rawText = response.text();
+  const label = parseModerationLabel(rawText);
   const source: Source = isDeviceSource ? 'on_device' : 'in_cloud';
 
   return {
@@ -170,33 +208,24 @@ export async function classifyComment(
 
 /**
  * Generates an on-demand explanation under 25 words.
- * Strictly checks consent: if consent is off and no on-device model exists, does not call cloud.
+ * Enforces synchronous consent checks before and after generation plus AbortSignal cancellation.
  */
 export async function explainComment(
   commentText: string,
   label: ModelLabel | string,
   rules: string[] = [],
   route: Route = 'prefer_device',
-  hasConsented: boolean = false
+  hasConsented: boolean = false,
+  options?: AIRequestOptions
 ): Promise<{ sentence: string; source: Source; latencyMs: number }> {
-  const hasLocal = hasLocalLanguageModelSupport();
+  const { effectiveMode, isConsentedNow } = prepareInferenceGuard(route, hasConsented, options);
 
-  const effectiveMode = !hasConsented
-    ? InferenceMode.ONLY_ON_DEVICE
-    : routeToInferenceMode(route);
+  const processedText = safeMaskForInference(commentText);
+  const processedRules = rules.map(safeMaskForInference);
 
-  // Guardrail 1: If cloud consent is OFF and route demands cloud, abort immediately
-  if (!hasConsented && route === 'only_cloud') {
-    throw new Error('device_unavailable: Cloud consent is off. Cannot explain via cloud.');
+  if (effectiveMode === InferenceMode.ONLY_IN_CLOUD && !isConsentedNow()) {
+    throw new Error('consent_revoked: Cloud consent was revoked before explanation request.');
   }
-
-  // Guardrail 2: If mode requires on-device and browser lacks on-device LanguageModel, abort
-  if (!hasLocal && (effectiveMode === InferenceMode.ONLY_ON_DEVICE || !hasConsented)) {
-    throw new Error('device_unavailable: On-device LanguageModel is not supported in this browser.');
-  }
-
-  const processedText = maskCloudPayload(commentText);
-  const processedRules = rules.map(maskCloudPayload);
 
   const app = getOrInitFirebase();
   const ai = getAI(app, { backend: new GoogleAIBackend() });
@@ -216,24 +245,30 @@ export async function explainComment(
     }
   });
 
-  const prompt = buildExplanationPrompt(processedText, label, processedRules);
+  const prompt = buildExplanationPrompt(processedText, label, processedRules, {
+    includeSystemPrompt: effectiveMode !== InferenceMode.ONLY_IN_CLOUD
+  });
 
   const startTime = performance.now();
-  const result = await model.generateContent(prompt);
+  const result = await model.generateContent(prompt, {
+    signal: options?.signal,
+    timeout: options?.timeoutMs
+  });
   const latencyMs = Math.round(performance.now() - startTime);
 
   const response = result.response;
-  const rawText = response.text().trim();
   const isDevice = response.inferenceSource === InferenceSource.ON_DEVICE;
+  const isCloud = !isDevice;
 
-  if (!hasConsented && !isDevice) {
-    throw new Error('Cloud consent violation: Explanation ran in cloud with consent off.');
+  if (options?.signal?.aborted) {
+    throw new Error('consent_revoked: Explanation response discarded after cancellation.');
+  }
+  if (!isConsentedNow() && isCloud) {
+    throw new Error('consent_revoked: Cloud consent is off; cloud explanation discarded.');
   }
 
+  const sentence = sanitizeExplanationOutput(response.text());
   const source: Source = isDevice ? 'on_device' : 'in_cloud';
-
-  const words = rawText.split(/\s+/);
-  const sentence = words.length > 25 ? words.slice(0, 25).join(' ') + '...' : rawText;
 
   return {
     sentence,

@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import { sanitizeCsvCell, exportCommentsToCsv, parseCommentsCsv, validateImportPayload } from './csv';
-import { Comment } from './types';
+import { Comment, VALID_LABELS } from './types';
 
 describe('CSV Formula Injection Defense & Parser', () => {
   describe('sanitizeCsvCell', () => {
@@ -10,6 +12,9 @@ describe('CSV Formula Injection Defense & Parser', () => {
       expect(sanitizeCsvCell('-500')).toBe(`"'-500"`);
       expect(sanitizeCsvCell('@username')).toBe(`"'@username"`);
       expect(sanitizeCsvCell('\tmalicious')).toBe(`"'\tmalicious"`);
+      expect(sanitizeCsvCell(' =HYPERLINK("http://evil.com","click")')).toBe(
+        `"' =HYPERLINK(""http://evil.com"",""click"")"`
+      );
     });
 
     it('escapes inner double quotes safely', () => {
@@ -87,6 +92,29 @@ describe('CSV Formula Injection Defense & Parser', () => {
       expect(res.validTexts[0].length).toBe(5000);
       expect(res.validTexts[1]).toBe('normal comment');
       expect(res.message).toContain('1 comment(s) truncated');
+    });
+  });
+
+  describe('eval/comments.csv Dataset Integrity', () => {
+    it('maintains strict tune/test split isolation and valid labels across all items', () => {
+      const rawCsv = readFileSync(resolve(process.cwd(), 'eval/comments.csv'), 'utf8');
+      const { items, errors } = parseCommentsCsv(rawCsv);
+
+      expect(errors).toEqual([]);
+      expect(items.length).toBeGreaterThanOrEqual(90);
+
+      const tuneItems = items.filter((i) => i.split === 'tune');
+      const testItems = items.filter((i) => i.split === 'test');
+      expect(tuneItems.length).toBeGreaterThanOrEqual(45);
+      expect(testItems.length).toBeGreaterThanOrEqual(45);
+
+      const tuneIds = new Set(tuneItems.map((i) => i.id));
+      const tuneTexts = new Set(tuneItems.map((i) => i.text.trim().toLowerCase()));
+      for (const t of testItems) {
+        expect(tuneIds.has(t.id)).toBe(false);
+        expect(tuneTexts.has(t.text.trim().toLowerCase())).toBe(false);
+        expect(VALID_LABELS).toContain(t.expected);
+      }
     });
   });
 });

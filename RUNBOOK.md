@@ -30,8 +30,8 @@ This runbook provides actionable procedures for volunteer moderators and adminis
 ### Diagnostic Checklist
 1. **Local Development**:
    - Ensure you are running in dev mode (`npm run dev`).
-   - Check browser DevTools console for `AppCheck debug token: [TOKEN]`.
-   - Register that debug token in the Firebase Console under **App Check** $\rightarrow$ **Apps** $\rightarrow$ **Manage Debug Tokens**.
+   - Configure both `VITE_RECAPTCHA_SITE_KEY` and `VITE_FIREBASE_APPCHECK_DEBUG_TOKEN` in `.env.local` (either your registered UUID or `true` to generate one in DevTools Console — no placeholder token fallback is permitted).
+   - Register the debug token in the Firebase Console under **App Check** $\rightarrow$ **Apps** $\rightarrow$ **Manage Debug Tokens**.
 2. **Production Hosting**:
    - Verify `VITE_RECAPTCHA_SITE_KEY` in `.env.local` is a valid reCAPTCHA Enterprise key.
    - Verify that your production domain (e.g. `mquen-ark10e07.web.app`) is added to the **Authorized Domains** list in both Google Cloud reCAPTCHA Console and Firebase App Check.

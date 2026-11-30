@@ -44,7 +44,27 @@ describe('maskCloudPayload PII Masking', () => {
     expect(maskCloudPayload('Release v1.2.3')).toBe('Release v1.2.3');
   });
 
-  it('handles empty and null strings gracefully', () => {
+  it('handles empty strings and extended PII/credential edge cases safely', () => {
     expect(maskCloudPayload('')).toBe('');
+    // Bearer / API keys / passwords / URL credentials
+    expect(maskCloudPayload('Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9')).toBe(
+      'Authorization: Bearer [TOKEN]'
+    );
+    expect(maskCloudPayload('https://alice:SuperSecret99@internal.example.com/path')).toBe(
+      'https://[CREDENTIAL]@internal.example.com/path'
+    );
+    expect(maskCloudPayload('password: MyPassword123!')).toBe('password: [SECRET]');
+    // Indian leading-zero mobile & Hinglish phone text
+    expect(maskCloudPayload('Mera number 09876543210 pe call karo')).toBe(
+      'Mera number [PHONE] pe call karo'
+    );
+    // Do NOT merge numbers across newlines into a fake phone number
+    expect(maskCloudPayload('Order 12345\n67890 items')).toBe('Order 12345\n67890 items');
+    // Street addresses
+    expect(maskCloudPayload('Meet at 124 Main Street tomorrow')).toBe('Meet at [ADDRESS] tomorrow');
+    // UUID segments must not be turned into phone numbers
+    expect(maskCloudPayload('Trace id 550e8400-e29b-41d4-a716-446655440000')).toBe(
+      'Trace id 550e8400-e29b-41d4-a716-446655440000'
+    );
   });
 });

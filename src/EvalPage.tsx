@@ -1,12 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { InferenceMode } from 'firebase/ai';
 import { motion, useReducedMotion } from 'framer-motion';
 import { classifyComment } from './ai/moderation';
+import { cloudConsent } from './core/consent';
 import { Route } from './core/types';
 import { parseCommentsCsv } from './core/csv';
 import {
   computeEvaluationMetrics,
   generateResultsMarkdown,
+  EVAL_DATASET_VERSION,
+  EVAL_PROMPT_VERSION,
   EvalItem,
   EvalPrediction,
   EvalReport
@@ -78,10 +81,23 @@ export const EvalPage: React.FC<EvalPageProps> = ({
   });
 
   const needsCloudConsent = mode !== InferenceMode.ONLY_ON_DEVICE && !hasConsented;
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (mode !== InferenceMode.ONLY_ON_DEVICE && !cloudConsent.hasConsented() && activeAbortRef.current) {
+      activeAbortRef.current.abort(new Error('consent_revoked: Cloud consent was revoked.'));
+    }
+  }, [hasConsented, mode]);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort(new Error('eval_unmounted: Evaluation page unmounted.'));
+    };
+  }, []);
 
   const runBenchmark = async () => {
     if (filteredItems.length === 0) return;
-    if (needsCloudConsent) return;
+    if (mode !== InferenceMode.ONLY_ON_DEVICE && !cloudConsent.hasConsented()) return;
 
     setIsRunning(true);
     setReport(null);
@@ -90,45 +106,77 @@ export const EvalPage: React.FC<EvalPageProps> = ({
 
     const predictions: EvalPrediction[] = [];
     const total = filteredItems.length;
+    const isCloudEligibleMode = mode !== InferenceMode.ONLY_ON_DEVICE;
+    const tracked = isCloudEligibleMode
+      ? cloudConsent.trackCloudController()
+      : { controller: new AbortController(), release: () => {} };
+    activeAbortRef.current = tracked.controller;
 
-    for (let i = 0; i < total; i++) {
-      const item = filteredItems[i];
-      setProgress({
-        current: i + 1,
-        total,
-        lastItem: `Processing #${item.id}...`
-      });
+    try {
+      for (let i = 0; i < total; i++) {
+        if (tracked.controller.signal.aborted) break;
+        if (isCloudEligibleMode && !cloudConsent.hasConsented()) break;
 
-      let route: Route = 'prefer_device';
-      if (mode === InferenceMode.ONLY_ON_DEVICE) route = 'only_device';
-      if (mode === InferenceMode.ONLY_IN_CLOUD) route = 'only_cloud';
-
-      const consentAllowed = hasConsented;
-
-      try {
-        const res = await classifyComment(item.text, route, rules, consentAllowed);
-        predictions.push({
-          id: item.id,
-          text: item.text,
-          expected: item.expected,
-          predicted: res.label,
-          source: res.source,
-          latencyMs: res.latencyMs
+        const item = filteredItems[i];
+        setProgress({
+          current: i + 1,
+          total,
+          lastItem: `Processing #${item.id}...`
         });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        predictions.push({
-          id: item.id,
-          text: item.text,
-          expected: item.expected,
-          predicted: 'invalid',
-          source: route === 'only_cloud' ? 'in_cloud' : 'on_device',
-          latencyMs: 0
-        });
-        setErrorLog((prev) => [...prev, `[Item ${item.id}]: ${msg}`]);
+
+        let route: Route = 'prefer_device';
+        if (mode === InferenceMode.ONLY_ON_DEVICE) route = 'only_device';
+        if (mode === InferenceMode.ONLY_IN_CLOUD) route = 'only_cloud';
+
+        try {
+          const res = await classifyComment(
+            item.text,
+            route,
+            rules,
+            isCloudEligibleMode ? cloudConsent.hasConsented() : false,
+            {
+              signal: tracked.controller.signal,
+              isConsented: () => (isCloudEligibleMode ? cloudConsent.hasConsented() : false)
+            }
+          );
+
+          if (res.source === 'in_cloud' && !cloudConsent.hasConsented()) {
+            setErrorLog((prev) => [...prev, `[Item ${item.id}]: Cloud consent revoked; result discarded.`]);
+            break;
+          }
+
+          predictions.push({
+            id: item.id,
+            text: item.text,
+            expected: item.expected,
+            predicted: res.label,
+            source: res.source,
+            latencyMs: res.latencyMs
+          });
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (tracked.controller.signal.aborted || msg.includes('consent_revoked')) {
+            setErrorLog((prev) => [...prev, `[Item ${item.id}]: Cloud benchmark cancelled (${msg}).`]);
+            break;
+          }
+          predictions.push({
+            id: item.id,
+            text: item.text,
+            expected: item.expected,
+            predicted: 'invalid',
+            source: route === 'only_cloud' ? 'in_cloud' : 'on_device',
+            latencyMs: 0
+          });
+          setErrorLog((prev) => [...prev, `[Item ${item.id}]: ${msg}`]);
+        }
+
+        await new Promise((r) => setTimeout(r, 20));
       }
-
-      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      tracked.release();
+      if (activeAbortRef.current === tracked.controller) {
+        activeAbortRef.current = null;
+      }
     }
 
     const computedReport = computeEvaluationMetrics(predictions);
@@ -159,7 +207,9 @@ export const EvalPage: React.FC<EvalPageProps> = ({
       chromeVersion: detectedChrome,
       model: modelDesc,
       mode,
-      split: selectedSplit
+      split: selectedSplit,
+      datasetVersion: EVAL_DATASET_VERSION,
+      promptVersion: EVAL_PROMPT_VERSION
     });
 
     setMarkdownOutput(generatedMd);
@@ -342,7 +392,7 @@ export const EvalPage: React.FC<EvalPageProps> = ({
                 {report.accuracyInterval.formatted}
               </div>
               <div className="eval-stat-card__sub mono-metric">
-                {report.correctCount} / {report.sampleSize} correct (Target: &gt;= 24/30)
+                {report.correctCount} / {report.sampleSize} correct (Target: &gt;= 80.0%)
               </div>
             </div>
 
@@ -352,17 +402,18 @@ export const EvalPage: React.FC<EvalPageProps> = ({
                 {(report.medianLatencyMs / 1000).toFixed(2)} s
               </div>
               <div className="eval-stat-card__sub mono-metric">
-                Target: &lt;= 10.0 s (p95: {(report.p95LatencyMs / 1000).toFixed(2)}s)
+                Target: &lt;= 10.0 s (p95 nearest-rank: {(report.p95LatencyMs / 1000).toFixed(2)}s)
               </div>
             </div>
 
             <div className="eval-stat-card">
-              <div className="eval-stat-card__label">Local Share</div>
+              <div className="eval-stat-card__label">Local vs Cloud Accuracy</div>
               <div className="eval-stat-card__value mono-metric" style={{ color: '#fbbf24' }}>
-                {report.localSharePercent}%
+                {report.localSharePercent}% local
               </div>
               <div className="eval-stat-card__sub mono-metric">
-                {report.onDeviceCount} device / {report.inCloudCount} cloud
+                Device: {report.onDeviceMetrics.correctCount}/{report.onDeviceCount} • Cloud:{' '}
+                {report.inCloudMetrics.correctCount}/{report.inCloudCount}
               </div>
             </div>
 

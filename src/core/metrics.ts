@@ -1,5 +1,8 @@
 import { Label, ModelLabel, Source, VALID_LABELS } from './types';
 
+export const EVAL_DATASET_VERSION = '2026.11-v2-multilingual';
+export const EVAL_PROMPT_VERSION = 'v1-delimited-enum';
+
 export interface EvalItem {
   id: string;
   text: string;
@@ -49,6 +52,15 @@ export interface EvalFailure {
   category: 'harmless_flagged' | 'missed_violation' | 'invalid_output' | 'label_confusion';
 }
 
+export interface SourceMetrics {
+  count: number;
+  correctCount: number;
+  invalidCount: number;
+  accuracyInterval: WilsonInterval;
+  medianLatencyMs: number;
+  p95LatencyMs: number;
+}
+
 export interface EvalReport {
   sampleSize: number;
   correctCount: number;
@@ -58,6 +70,8 @@ export interface EvalReport {
   localSharePercent: number;
   onDeviceCount: number;
   inCloudCount: number;
+  onDeviceMetrics: SourceMetrics;
+  inCloudMetrics: SourceMetrics;
   medianLatencyMs: number;
   p95LatencyMs: number;
   avgLatencyMs: number;
@@ -98,7 +112,7 @@ export function calculateWilsonInterval(successes: number, total: number): Wilso
 }
 
 /**
- * Computes median and p95 from array of numeric latencies.
+ * Computes median, nearest-rank p95 (`ceil(0.95 * N) - 1`), and mean latency in ms.
  */
 export function calculateLatencyStats(latencies: number[]): { median: number; p95: number; avg: number } {
   if (latencies.length === 0) {
@@ -109,26 +123,44 @@ export function calculateLatencyStats(latencies: number[]): { median: number; p9
   const mid = Math.floor(sorted.length / 2);
   const median = sorted.length % 2 !== 0 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 
-  const p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
+  // Nearest-rank percentile for 95th percentile
+  const p95Idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
   const p95 = sorted[p95Idx];
   const avg = Math.round(sorted.reduce((acc, v) => acc + v, 0) / sorted.length);
 
   return { median, p95, avg };
 }
 
+function computeSourceMetrics(predictions: EvalPrediction[]): SourceMetrics {
+  const count = predictions.length;
+  const correctCount = predictions.filter((p) => p.predicted === p.expected).length;
+  const invalidCount = predictions.filter((p) => p.predicted === 'invalid').length;
+  const latencyStats = calculateLatencyStats(predictions.map((p) => p.latencyMs));
+
+  return {
+    count,
+    correctCount,
+    invalidCount,
+    accuracyInterval: calculateWilsonInterval(correctCount, count),
+    medianLatencyMs: latencyStats.median,
+    p95LatencyMs: latencyStats.p95
+  };
+}
+
 /**
- * Computes the complete evaluation benchmark report.
+ * Computes the complete evaluation benchmark report including separate Local vs Cloud breakdowns.
  */
 export function computeEvaluationMetrics(predictions: EvalPrediction[]): EvalReport {
   const sampleSize = predictions.length;
   let correctCount = 0;
   let invalidCount = 0;
   let harmlessWronglyFlagged = 0;
-  let onDeviceCount = 0;
-  let inCloudCount = 0;
 
   const latencies: number[] = [];
   const failures: EvalFailure[] = [];
+
+  const onDevicePredictions: EvalPrediction[] = [];
+  const inCloudPredictions: EvalPrediction[] = [];
 
   // Initialize confusion matrix
   const matrix: Record<Label, Record<ModelLabel, number>> = {
@@ -143,16 +175,15 @@ export function computeEvaluationMetrics(predictions: EvalPrediction[]): EvalRep
     latencies.push(pred.latencyMs);
 
     if (pred.source === 'on_device') {
-      onDeviceCount++;
+      onDevicePredictions.push(pred);
     } else {
-      inCloudCount++;
+      inCloudPredictions.push(pred);
     }
 
     if (pred.predicted === 'invalid') {
       invalidCount++;
     }
 
-    // Populate confusion matrix
     if (matrix[pred.expected]) {
       matrix[pred.expected][pred.predicted] = (matrix[pred.expected][pred.predicted] || 0) + 1;
     }
@@ -160,11 +191,13 @@ export function computeEvaluationMetrics(predictions: EvalPrediction[]): EvalRep
     if (pred.predicted === pred.expected) {
       correctCount++;
     } else {
-      // Failure categorization
       let category: EvalFailure['category'] = 'label_confusion';
       if (pred.predicted === 'invalid') {
         category = 'invalid_output';
-      } else if (pred.expected === 'ok' && (pred.predicted === 'spam' || pred.predicted === 'insult' || pred.predicted === 'rule_break')) {
+      } else if (
+        pred.expected === 'ok' &&
+        (pred.predicted === 'spam' || pred.predicted === 'insult' || pred.predicted === 'rule_break')
+      ) {
         category = 'harmless_flagged';
         harmlessWronglyFlagged++;
       } else if (pred.expected !== 'ok' && pred.predicted === 'ok') {
@@ -183,12 +216,16 @@ export function computeEvaluationMetrics(predictions: EvalPrediction[]): EvalRep
     }
   }
 
+  const onDeviceCount = onDevicePredictions.length;
+  const inCloudCount = inCloudPredictions.length;
+  const onDeviceMetrics = computeSourceMetrics(onDevicePredictions);
+  const inCloudMetrics = computeSourceMetrics(inCloudPredictions);
+
   const accuracyInterval = calculateWilsonInterval(correctCount, sampleSize);
   const { median: medianLatencyMs, p95: p95LatencyMs, avg: avgLatencyMs } = calculateLatencyStats(latencies);
   const totalDurationMs = latencies.reduce((acc, v) => acc + v, 0);
   const localSharePercent = sampleSize > 0 ? Math.round((onDeviceCount / sampleSize) * 100) : 0;
 
-  // Calculate per-label precision, recall, f1
   const perLabelMetrics: LabelMetrics[] = VALID_LABELS.map((lbl) => {
     let tp = 0;
     let fp = 0;
@@ -227,6 +264,8 @@ export function computeEvaluationMetrics(predictions: EvalPrediction[]): EvalRep
     localSharePercent,
     onDeviceCount,
     inCloudCount,
+    onDeviceMetrics,
+    inCloudMetrics,
     medianLatencyMs,
     p95LatencyMs,
     avgLatencyMs,
@@ -252,6 +291,8 @@ export function generateResultsMarkdown(
     model: string;
     mode: string;
     split: string;
+    datasetVersion?: string;
+    promptVersion?: string;
   }
 ): string {
   const {
@@ -261,6 +302,8 @@ export function generateResultsMarkdown(
     invalidCount,
     harmlessWronglyFlagged,
     localSharePercent,
+    onDeviceMetrics,
+    inCloudMetrics,
     medianLatencyMs,
     p95LatencyMs,
     perLabelMetrics,
@@ -268,12 +311,14 @@ export function generateResultsMarkdown(
     failures
   } = report;
 
-  const targetMet = correctCount >= 24 && medianLatencyMs <= 10000;
+  const targetMet = sampleSize > 0 && accuracyInterval.accuracy >= 0.8 && medianLatencyMs <= 10000;
 
   let md = `# MQuen Local Evaluation Benchmark Results\n\n`;
   md += `## Benchmark Metadata\n`;
   md += `- **Date**: ${metadata.date}\n`;
   md += `- **Git Commit**: \`${metadata.commit}\`\n`;
+  md += `- **Dataset Version**: \`${metadata.datasetVersion || EVAL_DATASET_VERSION}\`\n`;
+  md += `- **Prompt Version**: \`${metadata.promptVersion || EVAL_PROMPT_VERSION}\`\n`;
   md += `- **Browser**: Chrome ${metadata.chromeVersion}\n`;
   md += `- **Model**: ${metadata.model}\n`;
   md += `- **Inference Mode**: \`${metadata.mode}\`\n`;
@@ -282,14 +327,20 @@ export function generateResultsMarkdown(
   md += `## Executive Summary\n`;
   md += `| Metric | Result | Target |\n`;
   md += `| :--- | :--- | :--- |\n`;
-  md += `| **Sample Size** | ${sampleSize} comments | 30 comments |\n`;
-  md += `| **Accuracy (95% Wilson)** | **${accuracyInterval.formatted}** (${correctCount}/${sampleSize}) | $\\ge 80.0\\%$ (24/30) |\n`;
+  md += `| **Sample Size** | ${sampleSize} comments | >= 30 comments |\n`;
+  md += `| **Accuracy (95% Wilson)** | **${accuracyInterval.formatted}** (${correctCount}/${sampleSize}) | $\\ge 80.0\\%$ |\n`;
   md += `| **Median Latency** | **${(medianLatencyMs / 1000).toFixed(2)} s** (${medianLatencyMs} ms) | $\\le 10.0$ s |\n`;
-  md += `| **p95 Latency** | ${(p95LatencyMs / 1000).toFixed(2)} s (${p95LatencyMs} ms) | - |\n`;
+  md += `| **p95 Latency (nearest-rank)** | ${(p95LatencyMs / 1000).toFixed(2)} s (${p95LatencyMs} ms) | - |\n`;
   md += `| **Local Share (ON_DEVICE)** | ${localSharePercent}% (${report.onDeviceCount}/${sampleSize}) | - |\n`;
   md += `| **Harmless Wrongly Flagged** | ${harmlessWronglyFlagged} | Minimize (FP) |\n`;
   md += `| **Invalid Outputs** | ${invalidCount} | 0 |\n`;
   md += `| **Benchmark Target Status** | **${targetMet ? 'PASSED ✓' : 'FAILED ✕'}** | Pass |\n\n`;
+
+  md += `## Inference Source Breakdown (Local vs Cloud)\n`;
+  md += `| Source | Count | Accuracy (95% Wilson) | Median Latency | p95 Latency | Invalid |\n`;
+  md += `| :--- | :--- | :--- | :--- | :--- | :--- |\n`;
+  md += `| \`on_device\` | ${onDeviceMetrics.count} | ${onDeviceMetrics.accuracyInterval.formatted} (${onDeviceMetrics.correctCount}/${onDeviceMetrics.count}) | ${onDeviceMetrics.medianLatencyMs} ms | ${onDeviceMetrics.p95LatencyMs} ms | ${onDeviceMetrics.invalidCount} |\n`;
+  md += `| \`in_cloud\` | ${inCloudMetrics.count} | ${inCloudMetrics.accuracyInterval.formatted} (${inCloudMetrics.correctCount}/${inCloudMetrics.count}) | ${inCloudMetrics.medianLatencyMs} ms | ${inCloudMetrics.p95LatencyMs} ms | ${inCloudMetrics.invalidCount} |\n\n`;
 
   md += `## Per-Label Performance\n`;
   md += `| Label | Support | Precision | Recall | F1 Score |\n`;

@@ -67,6 +67,12 @@ describe('Evaluation Metrics', () => {
       expect(report.failures.length).toBe(2);
       expect(report.failures.find((f) => f.id === '4')?.category).toBe('harmless_flagged');
       expect(report.failures.find((f) => f.id === '5')?.category).toBe('invalid_output');
+
+      // Source breakdown metrics (Local vs Cloud)
+      expect(report.onDeviceMetrics.count).toBe(4);
+      expect(report.onDeviceMetrics.correctCount).toBe(3);
+      expect(report.inCloudMetrics.count).toBe(1);
+      expect(report.inCloudMetrics.invalidCount).toBe(1);
     });
   });
 

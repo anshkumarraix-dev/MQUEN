@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ModerationQueue } from './queue';
+import { ConsentManager } from './consent';
 import { Comment, Route } from './types';
 
 function createMockComment(id: string, text: string = 'Test comment', status: Comment['status'] = 'queued'): Comment {
@@ -289,7 +290,7 @@ describe('ModerationQueue', () => {
     });
 
     it('mergeCommentFields merges only named fields and never overwrites status or humanLabel (1.3)', () => {
-      const queue = new ModerationQueue();
+      const queue = new ModerationQueue({ initialContext: { hasConsented: true } });
       queue.addComments([createMockComment('merge-1', 'Test comment text')]);
 
       // Human makes a decision to approve with humanLabel 'ok'
@@ -439,6 +440,207 @@ describe('ModerationQueue', () => {
       }
 
       expect(queue.isQueuePaused()).toBe(false);
+    });
+  });
+
+  describe('Security & Concurrency Race Condition Tests', () => {
+    it('ConsentManager defaults to off and aborts tracked cloud controllers on revoke', () => {
+      const manager = new ConsentManager();
+      expect(manager.hasConsented()).toBe(false);
+
+      const denied = manager.trackCloudController();
+      expect(denied.controller.signal.aborted).toBe(true);
+
+      manager.setConsent(true);
+      expect(manager.hasConsented()).toBe(true);
+      const active = manager.trackCloudController();
+      expect(active.controller.signal.aborted).toBe(false);
+
+      manager.setConsent(false);
+      expect(manager.hasConsented()).toBe(false);
+      expect(active.controller.signal.aborted).toBe(true);
+      active.release();
+    });
+
+    it('clearAll() prevents active in-flight inference from reinserting deleted items', async () => {
+      let resolveRun!: (v: any) => void;
+      const onUpdated = vi.fn();
+
+      const mockClassifier = vi.fn().mockImplementation(
+        (_c: Comment, _r: Route, _h: boolean, _rules: string[], opts?: { signal?: AbortSignal }) =>
+          new Promise((resolve) => {
+            resolveRun = resolve;
+            // Intentionally ignore signal to test worst-case late resolution!
+            void opts;
+          })
+      );
+
+      const queue = new ModerationQueue({
+        classifier: mockClassifier,
+        onCommentUpdated: onUpdated,
+        initialContext: { isOnline: true, hasConsented: false }
+      });
+
+      queue.addComments([createMockComment('race-clear-1', 'Active item'), createMockComment('race-clear-2', 'Next item')]);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(queue.getComment('race-clear-1')?.status).toBe('running');
+
+      const updateCountBeforeClear = onUpdated.mock.calls.length;
+      queue.clearAll();
+      expect(queue.getComments()).toHaveLength(0);
+
+      // Late SDK promise resolves after clearAll()
+      resolveRun({
+        modelLabel: 'spam',
+        source: 'on_device',
+        latencyMs: 90
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(queue.getComments()).toHaveLength(0);
+      expect(queue.getComment('race-clear-1')).toBeUndefined();
+      expect(onUpdated.mock.calls.length).toBe(updateCountBeforeClear);
+    });
+
+    it('deleteComment() during active inference aborts and never recreates the deleted item', async () => {
+      let signalWasAborted = false;
+      let resolveRun!: (v: any) => void;
+
+      const mockClassifier = vi.fn().mockImplementation(
+        (_c: Comment, _r: Route, _h: boolean, _rules: string[], opts?: { signal?: AbortSignal }) =>
+          new Promise((resolve) => {
+            opts?.signal?.addEventListener('abort', () => {
+              signalWasAborted = true;
+            });
+            resolveRun = resolve;
+          })
+      );
+
+      const queue = new ModerationQueue({
+        classifier: mockClassifier,
+        initialContext: { isOnline: true, hasConsented: false }
+      });
+
+      queue.addComments([createMockComment('del-1', 'Item to delete')]);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(queue.getComment('del-1')?.status).toBe('running');
+
+      expect(queue.deleteComment('del-1')).toBe(true);
+      expect(signalWasAborted).toBe(true);
+      expect(queue.getComment('del-1')).toBeUndefined();
+
+      resolveRun({ modelLabel: 'ok', source: 'on_device', latencyMs: 30 });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(queue.getComment('del-1')).toBeUndefined();
+    });
+
+    it('revoking consent during active cloud request aborts and discards late cloud results', async () => {
+      const consent = new ConsentManager(true);
+      let resolveCloud!: (v: any) => void;
+      let abortedObserved = false;
+
+      const mockClassifier = vi.fn().mockImplementation(
+        (_c: Comment, _r: Route, _h: boolean, _rules: string[], opts?: { signal?: AbortSignal }) =>
+          new Promise((resolve) => {
+            opts?.signal?.addEventListener('abort', () => {
+              abortedObserved = true;
+            });
+            resolveCloud = resolve;
+          })
+      );
+
+      const queue = new ModerationQueue({
+        classifier: mockClassifier,
+        consentManager: consent,
+        initialContext: { isOnline: true, hasConsented: true }
+      });
+
+      // Devanagari comment goes to only_cloud
+      queue.addComments([
+        createMockComment('h-active', 'यह सक्रिय क्लाउड अनुरोध है'),
+        createMockComment('h-queued', 'यह कतार में प्रतीक्षारत है')
+      ]);
+
+      await new Promise((r) => setTimeout(r, 15));
+      expect(queue.getComment('h-active')?.status).toBe('running');
+
+      // Revoke consent mid-flight
+      consent.setConsent(false);
+      expect(abortedObserved).toBe(true);
+      expect(queue.getComment('h-queued')?.status).toBe('needs_review');
+      expect(queue.getComment('h-queued')?.route).toBe('manual');
+
+      // Even if the external promise still resolves after abort:
+      resolveCloud({
+        modelLabel: 'spam',
+        source: 'in_cloud',
+        latencyMs: 250
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const activeAfter = queue.getComment('h-active')!;
+      expect(activeAfter.status).toBe('needs_review');
+      expect(activeAfter.route).toBe('manual');
+      expect(activeAfter.modelLabel).toBeUndefined();
+      expect(activeAfter.source).not.toBe('in_cloud');
+    });
+
+    it('discards cloud retry result if consent is revoked right as cloud retry responds', async () => {
+      const consent = new ConsentManager(true);
+      let callCount = 0;
+
+      const mockClassifier = vi.fn().mockImplementation(async () => {
+        callCount++;
+        if (callCount === 1) {
+          return { modelLabel: 'unsure', source: 'on_device', latencyMs: 15 };
+        }
+        // Revoke consent synchronously right before cloud retry resolves
+        consent.setConsent(false);
+        return { modelLabel: 'spam', source: 'in_cloud', latencyMs: 95 };
+      });
+
+      const queue = new ModerationQueue({
+        classifier: mockClassifier,
+        consentManager: consent,
+        initialContext: { isOnline: true, hasConsented: true }
+      });
+
+      queue.addComments([createMockComment('retry-race', 'Ambiguous Latin comment')]);
+      await new Promise((r) => setTimeout(r, 60));
+
+      const item = queue.getComment('retry-race')!;
+      expect(item.source).not.toBe('in_cloud');
+      expect(item.modelLabel).not.toBe('spam');
+    });
+
+    it('mergeCommentFields refuses in_cloud updates when consent is off', () => {
+      const queue = new ModerationQueue({ initialContext: { hasConsented: false } });
+      queue.addComments([createMockComment('no-consent-merge', 'Plain comment', 'needs_review')]);
+
+      const merged = queue.mergeCommentFields('no-consent-merge', {
+        modelLabel: 'spam',
+        source: 'in_cloud',
+        latencyMs: 100
+      });
+
+      expect(merged?.modelLabel).toBeUndefined();
+      expect(merged?.source).toBeUndefined();
+    });
+
+    it('handles classifier timeout cleanly as failed status', async () => {
+      const neverResolves = vi.fn().mockImplementation(() => new Promise(() => {}));
+      const queue = new ModerationQueue({
+        classifier: neverResolves,
+        timeoutMs: 35,
+        initialContext: { isOnline: true, hasConsented: false }
+      });
+
+      queue.addComments([createMockComment('timeout-1', 'Stuck inference')]);
+      await new Promise((r) => setTimeout(r, 80));
+
+      const item = queue.getComment('timeout-1')!;
+      expect(item.status).toBe('failed');
+      expect(item.errorCode).toContain('timeout');
     });
   });
 });
