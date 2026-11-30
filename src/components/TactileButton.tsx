@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { HTMLMotionProps, motion, useReducedMotion } from 'framer-motion';
 
 export type TactileVariant =
   | 'primary'
@@ -13,7 +14,7 @@ export type TactileVariant =
 export type TactileSize = 'sm' | 'md';
 
 export interface TactileButtonProps
-  extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'type'> {
+  extends Omit<HTMLMotionProps<'button'>, 'type' | 'children'> {
   variant?: TactileVariant;
   size?: TactileSize;
   type?: 'button' | 'submit' | 'reset';
@@ -49,6 +50,8 @@ export const TactileButton: React.FC<TactileButtonProps> = ({
 }) => {
   const [ripples, setRipples] = useState<RippleWave[]>([]);
   const [isPressed, setIsPressed] = useState(false);
+  const reducedMotionHook = useReducedMotion();
+  const isReducedMotion = Boolean(reducedMotionHook) || prefersReducedMotion();
   const nextIdRef = useRef(0);
   const timersRef = useRef<number[]>([]);
 
@@ -122,12 +125,17 @@ export const TactileButton: React.FC<TactileButtonProps> = ({
     .filter(Boolean)
     .join(' ');
 
+  const enableSpring = !disabled && !isReducedMotion;
+
   return (
-    <button
+    <motion.button
       type={type}
       disabled={disabled}
       className={classes}
       data-pressed={isPressed ? 'true' : undefined}
+      whileHover={enableSpring ? { y: -1, scale: 1.01 } : undefined}
+      whileTap={enableSpring ? { scale: 0.97 } : undefined}
+      transition={{ type: 'spring', stiffness: 460, damping: 28 }}
       onPointerDown={handlePointerDown}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
@@ -150,6 +158,6 @@ export const TactileButton: React.FC<TactileButtonProps> = ({
         />
       ))}
       {children}
-    </button>
+    </motion.button>
   );
 };

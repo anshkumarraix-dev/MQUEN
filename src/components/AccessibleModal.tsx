@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { motion, useReducedMotion } from 'framer-motion';
 import { TactileButton } from './TactileButton';
 import { IconClose } from './Icons';
 
@@ -24,6 +25,7 @@ export const AccessibleModal: React.FC<AccessibleModalProps> = ({
   children,
   footer
 }) => {
+  const reducedMotion = useReducedMotion();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const previousActiveRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
@@ -106,11 +108,14 @@ export const AccessibleModal: React.FC<AccessibleModalProps> = ({
         }
       }}
     >
-      <div
+      <motion.div
         ref={panelRef}
-        className="modal-panel"
+        className="modal-panel glass-surface"
         style={{ maxWidth }}
         tabIndex={-1}
+        initial={reducedMotion ? false : { opacity: 0, y: 10, scale: 0.98 }}
+        animate={reducedMotion ? undefined : { opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
       >
         <div className="modal-header">
           <h2 id={titleId} className="modal-title">
@@ -130,7 +135,7 @@ export const AccessibleModal: React.FC<AccessibleModalProps> = ({
         <div>{children}</div>
 
         {footer && <div className="modal-footer">{footer}</div>}
-      </div>
+      </motion.div>
     </div>
   );
 };

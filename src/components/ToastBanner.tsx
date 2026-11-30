@@ -1,4 +1,5 @@
 import React from 'react';
+import { motion, useReducedMotion } from 'framer-motion';
 import { TactileButton } from './TactileButton';
 import { IconAlert, IconCheck, IconClose, IconInfo } from './Icons';
 
@@ -16,6 +17,8 @@ export interface ToastBannerProps {
 }
 
 export const ToastBanner: React.FC<ToastBannerProps> = ({ toast, onDismiss }) => {
+  const reducedMotion = useReducedMotion();
+
   if (!toast) return null;
 
   const isError = toast.tone === 'error';
@@ -33,12 +36,15 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({ toast, onDismiss }) =>
   };
 
   return (
-    <div
+    <motion.div
       key={toast.id}
-      className={`toast-banner toast-banner--${toast.tone}`}
+      className={`toast-banner toast-banner--${toast.tone} glass-surface`}
       role={isError ? 'alert' : 'status'}
       aria-live={isError ? 'assertive' : 'polite'}
       aria-atomic="true"
+      initial={reducedMotion ? false : { opacity: 0, y: -6 }}
+      animate={reducedMotion ? undefined : { opacity: 1, y: 0 }}
+      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
     >
       <span className="toast-banner__message">
         {renderIcon()}
@@ -53,6 +59,6 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({ toast, onDismiss }) =>
         <IconClose size={14} />
         <span>Dismiss</span>
       </TactileButton>
-    </div>
+    </motion.div>
   );
 };
