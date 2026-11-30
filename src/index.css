@@ -592,6 +592,11 @@ input[type='color'] {
   background-color: #253349;
 }
 
+.rules-accordion-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .rules-accordion-title {
   display: inline-flex;
   align-items: center;
@@ -891,6 +896,15 @@ input[type='color'] {
 .filter-chip:hover {
   border-color: var(--border-control-strong);
   background-color: var(--bg-surface-secondary);
+}
+
+.filter-chip:active {
+  transform: scale(0.96);
+}
+
+.filter-chip:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .filter-chip[aria-pressed='true'] {
