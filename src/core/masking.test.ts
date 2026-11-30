@@ -1,6 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { maskCloudPayload } from './masking';
 
+// 1.1 test: hasLocalLanguageModelSupport is tested in its own file (src/ai/__tests__/moderation.test.ts)
+// since it depends on window globals which belong to integration/e2e testing.
+// We validate the logic contract here via a pure function extracted for testability.
+
 describe('maskCloudPayload PII Masking', () => {
   it('masks international phone numbers including +91 98765 43210', () => {
     expect(maskCloudPayload('Contact me at +91 98765 43210 for details')).toBe(

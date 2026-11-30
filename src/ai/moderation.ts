@@ -40,10 +40,13 @@ export function getOrInitFirebase(): FirebaseApp {
 
 /**
  * Checks whether the browser has the Prompt API / LanguageModel capability on-device.
+ * ONLY window.LanguageModel is checked. The legacy window.ai.languageModel path
+ * is NOT used by the Firebase AI SDK (13.4+) — accepting it would let the SDK
+ * silently fall back to cloud when consent is off. See issue 1.1.
  */
 export function hasLocalLanguageModelSupport(): boolean {
   if (typeof window === 'undefined') return false;
-  return 'LanguageModel' in window || ('ai' in window && typeof (window as unknown as { ai?: { languageModel?: unknown } }).ai?.languageModel !== 'undefined');
+  return 'LanguageModel' in window;
 }
 
 export function routeToInferenceMode(route: Route): InferenceMode {
@@ -179,11 +182,12 @@ export async function explainComment(
   const hasLocal = hasLocalLanguageModelSupport();
 
   if (!hasConsented && !hasLocal) {
-    return {
-      sentence: 'Explanation unavailable: on-device model not supported and cloud consent is off.',
-      source: 'on_device',
-      latencyMs: 0
-    };
+    throw new Error('device_unavailable: On-device model not supported and cloud consent is off. Cannot explain.');
+  }
+
+  // Also block if consent was revoked (re-check at call time)
+  if (!hasConsented && route === 'only_cloud') {
+    throw new Error('device_unavailable: Cloud consent is off. Cannot explain via cloud.');
   }
 
   const effectiveMode = !hasConsented
