@@ -1,8 +1,16 @@
+
 import { FirebaseApp } from 'firebase/app';
-import { initializeAppCheck, ReCaptchaEnterpriseProvider, AppCheck } from 'firebase/app-check';
+
+import {
+  initializeAppCheck,
+  ReCaptchaEnterpriseProvider,
+  AppCheck
+} from 'firebase/app-check';
+
 import { isPlaceholderEnvValue } from './config';
 
-let appCheckInstance: AppCheck | null = null;
+// Maintain one App Check instance per Firebase app.
+const appCheckInstances = new WeakMap<FirebaseApp, AppCheck>();
 
 export interface AppCheckEnvValidation {
   valid: boolean;
@@ -16,12 +24,18 @@ export interface AppCheckEnvValidation {
  * Never returns or fabricates dummy/placeholder tokens.
  */
 export function validateAppCheckEnv(
-  env: { VITE_RECAPTCHA_SITE_KEY?: string; VITE_FIREBASE_APPCHECK_DEBUG_TOKEN?: string },
+  env: {
+    VITE_RECAPTCHA_SITE_KEY?: string;
+    VITE_FIREBASE_APPCHECK_DEBUG_TOKEN?: string;
+  },
   isDev: boolean
 ): AppCheckEnvValidation {
   const siteKey = env.VITE_RECAPTCHA_SITE_KEY?.trim() ?? '';
-  const hasValidSiteKey = Boolean(siteKey) && !isPlaceholderEnvValue(siteKey);
 
+  const hasValidSiteKey =
+    Boolean(siteKey) && !isPlaceholderEnvValue(siteKey);
+
+  // Production requires a valid reCAPTCHA Enterprise site key.
   if (!isDev) {
     if (!hasValidSiteKey) {
       return {
@@ -30,10 +44,17 @@ export function validateAppCheckEnv(
           'app_check_failed: Missing valid VITE_RECAPTCHA_SITE_KEY in production. App Check cannot be initialized.'
       };
     }
-    return { valid: true, siteKey };
+
+    return {
+      valid: true,
+      siteKey
+    };
   }
 
-  const rawDebug = env.VITE_FIREBASE_APPCHECK_DEBUG_TOKEN?.trim() ?? '';
+  // Read debug token configuration only in development.
+  const rawDebug =
+    env.VITE_FIREBASE_APPCHECK_DEBUG_TOKEN?.trim() ?? '';
+
   if (rawDebug && !isPlaceholderEnvValue(rawDebug)) {
     if (!hasValidSiteKey) {
       return {
@@ -42,8 +63,15 @@ export function validateAppCheckEnv(
           'app_check_failed: VITE_RECAPTCHA_SITE_KEY is required alongside VITE_FIREBASE_APPCHECK_DEBUG_TOKEN.'
       };
     }
-    const debugToken: string | boolean = rawDebug.toLowerCase() === 'true' ? true : rawDebug;
-    return { valid: true, siteKey, debugToken };
+
+    const debugToken: string | boolean =
+      rawDebug.toLowerCase() === 'true' ? true : rawDebug;
+
+    return {
+      valid: true,
+      siteKey,
+      debugToken
+    };
   }
 
   if (!hasValidSiteKey) {
@@ -54,19 +82,34 @@ export function validateAppCheckEnv(
     };
   }
 
-  return { valid: true, siteKey };
+  return {
+    valid: true,
+    siteKey
+  };
 }
 
+/**
+ * Initializes Firebase App Check for the supplied Firebase app.
+ *
+ * Uses a WeakMap to prevent repeated initialization through this module
+ * and to keep instances associated with their respective Firebase apps.
+ */
 export function initAppCheck(app: FirebaseApp): AppCheck {
-  if (appCheckInstance) {
-    return appCheckInstance;
+  // Return the existing instance if this app was already initialized here.
+  const existingInstance = appCheckInstances.get(app);
+
+  if (existingInstance) {
+    return existingInstance;
   }
 
   const isDev = Boolean(import.meta.env.DEV);
+
   const validation = validateAppCheckEnv(
     {
-      VITE_RECAPTCHA_SITE_KEY: import.meta.env.VITE_RECAPTCHA_SITE_KEY,
-      // Only read debug token configuration during development builds
+      VITE_RECAPTCHA_SITE_KEY:
+        import.meta.env.VITE_RECAPTCHA_SITE_KEY,
+
+      // Debug token configuration is excluded from production.
       VITE_FIREBASE_APPCHECK_DEBUG_TOKEN: isDev
         ? import.meta.env.VITE_FIREBASE_APPCHECK_DEBUG_TOKEN
         : undefined
@@ -75,19 +118,30 @@ export function initAppCheck(app: FirebaseApp): AppCheck {
   );
 
   if (!validation.valid || !validation.siteKey) {
-    throw new Error(validation.errorMessage || 'app_check_failed: App Check configuration is invalid.');
+    throw new Error(
+      validation.errorMessage ||
+      'app_check_failed: App Check configuration is invalid.'
+    );
   }
 
+  // Configure the official Firebase App Check debug token mechanism
+  // only in development builds.
   if (isDev && validation.debugToken !== undefined) {
-    // Official Firebase App Check debug token mechanism (strictly stripped from production builds)
-    (self as { FIREBASE_APPCHECK_DEBUG_TOKEN?: string | boolean }).FIREBASE_APPCHECK_DEBUG_TOKEN =
-      validation.debugToken;
+    (
+      self as {
+        FIREBASE_APPCHECK_DEBUG_TOKEN?: string | boolean;
+      }
+    ).FIREBASE_APPCHECK_DEBUG_TOKEN = validation.debugToken;
   }
 
-  appCheckInstance = initializeAppCheck(app, {
+  // Initialize App Check using reCAPTCHA Enterprise.
+  const instance = initializeAppCheck(app, {
     provider: new ReCaptchaEnterpriseProvider(validation.siteKey),
     isTokenAutoRefreshEnabled: true
   });
 
-  return appCheckInstance;
+  // Cache the instance for this Firebase app.
+  appCheckInstances.set(app, instance);
+
+  return instance;
 }
