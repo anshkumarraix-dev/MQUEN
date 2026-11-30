@@ -263,6 +263,31 @@ describe('ModerationQueue', () => {
       expect(queue.getComment('t1')?.modelLabel).toBe('rule_break');
     });
 
+    it('reRunUnreviewed never erases human relabels and skips items with humanLabel', async () => {
+      const mockClassifier = vi.fn().mockResolvedValue({
+        modelLabel: 'ok',
+        source: 'on_device',
+        latencyMs: 10
+      });
+
+      const queue = new ModerationQueue({ classifier: mockClassifier });
+      queue.addComments([createMockComment('relabeled-1', 'This is an insult')]);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Relabel the comment to 'insult'
+      queue.relabelHumanDecision('relabeled-1', 'insult');
+      expect(queue.getComment('relabeled-1')?.humanLabel).toBe('insult');
+
+      // Now run reRunUnreviewed
+      queue.reRunUnreviewed();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // humanLabel MUST be preserved, not wiped to undefined!
+      const comment = queue.getComment('relabeled-1');
+      expect(comment?.humanLabel).toBe('insult');
+      expect(comment?.status).not.toBe('queued');
+    });
+
     it('relabeling a queued comment does not leave it in running status after inference', async () => {
       const mockClassifier = vi.fn().mockImplementation(async () => {
         await new Promise((r) => setTimeout(r, 40));

@@ -182,20 +182,22 @@ export class ModerationQueue {
   public reRunUnreviewed(): void {
     let updated = false;
     for (const [id, comment] of this.comments.entries()) {
-      // Re-run unreviewed items (queued, failed, needs_review without human decision)
-      if (comment.status !== 'approved' && comment.status !== 'removed') {
-        const retried: Comment = {
-          ...comment,
-          status: 'queued',
-          modelLabel: undefined,
-          humanLabel: undefined,
-          errorCode: undefined,
-          rulesVersion: this.context.rulesVersion
-        };
-        this.comments.set(id, retried);
-        if (this.onCommentUpdated) this.onCommentUpdated(retried);
-        updated = true;
+      // An item with a humanLabel or approved/removed status counts as reviewed: skip it!
+      // Never clear humanLabel automatically.
+      if (comment.status === 'approved' || comment.status === 'removed' || comment.humanLabel !== undefined) {
+        continue;
       }
+
+      const retried: Comment = {
+        ...comment,
+        status: 'queued',
+        modelLabel: undefined,
+        errorCode: undefined,
+        rulesVersion: this.context.rulesVersion
+      };
+      this.comments.set(id, retried);
+      if (this.onCommentUpdated) this.onCommentUpdated(retried);
+      updated = true;
     }
     if (updated) {
       this.notifyQueueChange();
