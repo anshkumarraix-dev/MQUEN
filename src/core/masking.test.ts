@@ -23,9 +23,25 @@ describe('maskCloudPayload PII Masking', () => {
     );
   });
 
-  it('does not mask small numbers, years, or currency', () => {
-    const text = 'In 2026, 500 participants attended and spent 100 dollars';
-    expect(maskCloudPayload(text)).toBe(text);
+  it('correctly handles Section 1.5 table test cases', () => {
+    // Must mask:
+    expect(maskCloudPayload('Reach out at +91 98765 43210')).toBe('Reach out at [PHONE]');
+    expect(maskCloudPayload('Reach out at 98765-43210')).toBe('Reach out at [PHONE]');
+    expect(maskCloudPayload('Reach out at 9876543210')).toBe('Reach out at [PHONE]');
+    expect(maskCloudPayload('Reach out at +1 (555) 123-4567')).toBe('Reach out at [PHONE]');
+    expect(maskCloudPayload('Reach out at (022) 2345 6789')).toBe('Reach out at [PHONE]');
+    expect(maskCloudPayload('Reach out at 1234 5678 9012')).toBe('Reach out at [PHONE]');
+    expect(maskCloudPayload('Email test@example.com')).toBe('Email [EMAIL]');
+    expect(maskCloudPayload('Follow @handle_123')).toBe('Follow [@USER]');
+
+    // Must stay unchanged:
+    expect(maskCloudPayload('Order 123456')).toBe('Order 123456');
+    expect(maskCloudPayload('Years 2026 2027')).toBe('Years 2026 2027');
+    expect(maskCloudPayload('Price is 1500000')).toBe('Price is 1500000');
+    expect(maskCloudPayload('build 20261130')).toBe('build 20261130');
+    expect(maskCloudPayload('IP 192.168.100.200')).toBe('IP 192.168.100.200');
+    expect(maskCloudPayload('Created at 2026-11-30 12:00')).toBe('Created at 2026-11-30 12:00');
+    expect(maskCloudPayload('Release v1.2.3')).toBe('Release v1.2.3');
   });
 
   it('handles empty and null strings gracefully', () => {
