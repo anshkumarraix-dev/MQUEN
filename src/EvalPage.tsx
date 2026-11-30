@@ -124,14 +124,26 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void; hasConsented: boole
     const computedReport = computeEvaluationMetrics(predictions);
     setReport(computedReport);
 
+    const chromeMatch = navigator.userAgent.match(/Chrome\/(\d+(\.\d+)*)/);
+    const detectedChrome = chromeMatch ? chromeMatch[1] : (navigator.userAgent.includes('Chrome') ? 'Detected Chrome' : 'Non-Chrome');
+    const commitStr = typeof __APP_COMMIT__ !== 'undefined' ? __APP_COMMIT__ : 'dev';
+
+    const deviceCount = predictions.filter((p) => p.source === 'on_device').length;
+    const cloudCount = predictions.filter((p) => p.source === 'in_cloud').length;
+    const observedSummary = `observed: ${deviceCount} on-device, ${cloudCount} in-cloud`;
+
+    const modelDesc =
+      mode === InferenceMode.ONLY_IN_CLOUD
+        ? `gemini-3.5-flash-lite (Cloud) [${observedSummary}]`
+        : mode === InferenceMode.ONLY_ON_DEVICE
+        ? `on-device model (Built-in AI) [${observedSummary}]`
+        : `hybrid (on-device preferred / Gemini cloud) [${observedSummary}]`;
+
     const generatedMd = generateResultsMarkdown(computedReport, {
       date: new Date().toISOString().split('T')[0],
-      commit: 'release-a-p4',
-      chromeVersion: navigator.userAgent.includes('Chrome') ? '158' : 'Unknown',
-      model:
-        mode === InferenceMode.ONLY_IN_CLOUD
-          ? 'gemini-3.5-flash-lite (Cloud)'
-          : 'Gemma 4 (Local CPU / Built-in AI)',
+      commit: commitStr,
+      chromeVersion: detectedChrome,
+      model: modelDesc,
       mode,
       split: selectedSplit
     });
@@ -222,12 +234,18 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void; hasConsented: boole
         <TactileButton
           variant="success"
           onClick={runBenchmark}
-          disabled={isRunning || filteredItems.length === 0}
+          disabled={isRunning || filteredItems.length === 0 || needsCloudConsent}
         >
           {!isRunning && <IconPlay size={15} />}
           <span>{isRunning ? `Running (${progress.current}/${progress.total})...` : 'Run Benchmark'}</span>
         </TactileButton>
       </div>
+
+      {needsCloudConsent && (
+        <div style={{ padding: '0.75rem 1rem', background: 'rgba(245, 158, 11, 0.1)', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: '6px', color: '#fbbf24', fontSize: '0.85rem', marginBottom: '1rem' }}>
+          <strong>Cloud Consent Required:</strong> The selected mode ({mode === InferenceMode.ONLY_IN_CLOUD ? 'ONLY_IN_CLOUD' : 'PREFER_ON_DEVICE'}) requires cloud access, but Cloud Consent is currently OFF. Return to the queue to enable Cloud Consent, or select ONLY_ON_DEVICE.
+        </div>
+      )}
 
       {/* Progress Indicator */}
       {isRunning && (

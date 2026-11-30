@@ -65,9 +65,8 @@ export function App() {
   });
 
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
-  const [hasConsented, setHasConsented] = useState<boolean>(() => {
-    return localStorage.getItem('mquen_cloud_consent') === 'true';
-  });
+  // Section 1.8: Cloud consent is off by default on every new page load (not restored from localStorage)
+  const [hasConsented, setHasConsented] = useState<boolean>(false);
   const [showConsentModal, setShowConsentModal] = useState<boolean>(false);
 
   // Moderator Community Rules State
@@ -93,6 +92,7 @@ export function App() {
   const [isRulesPanelOpen, setIsRulesPanelOpen] = useState<boolean>(false);
 
   const [isDeviceReady, setIsDeviceReady] = useState(false);
+  const [deviceAvailability, setDeviceAvailability] = useState<'unavailable' | 'downloadable' | 'downloading' | 'ready'>('unavailable');
   const [isInitializingDevice, setIsInitializingDevice] = useState(false);
   const [deviceDownloadProgress, setDeviceDownloadProgress] = useState<number | null>(null);
 
@@ -135,6 +135,57 @@ export function App() {
     const timer = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  // Section 1.8: Query LanguageModel.availability() with exact options
+  useEffect(() => {
+    let active = true;
+    const checkAvailability = async () => {
+      if (typeof window === 'undefined' || !('LanguageModel' in window)) {
+        if (active) {
+          setDeviceAvailability('unavailable');
+          setIsDeviceReady(false);
+        }
+        return;
+      }
+      try {
+        const LM = (window as unknown as { LanguageModel: { availability: (opts: unknown) => Promise<string> } }).LanguageModel;
+        if (typeof LM.availability === 'function') {
+          const avail = await LM.availability({
+            expectedInputs: [{ type: 'text', languages: ['en'] }],
+            expectedOutputs: [{ type: 'text', languages: ['en'] }]
+          });
+          if (!active) return;
+          if (avail === 'readily') {
+            setDeviceAvailability('ready');
+            setIsDeviceReady(true);
+          } else if (avail === 'after-download') {
+            setDeviceAvailability('downloadable');
+            setIsDeviceReady(false);
+          } else if (avail === 'downloading') {
+            setDeviceAvailability('downloading');
+            setIsDeviceReady(false);
+          } else {
+            setDeviceAvailability('unavailable');
+            setIsDeviceReady(false);
+          }
+        } else {
+          if (active) {
+            setDeviceAvailability('ready');
+            setIsDeviceReady(true);
+          }
+        }
+      } catch {
+        if (active) {
+          setDeviceAvailability('unavailable');
+          setIsDeviceReady(false);
+        }
+      }
+    };
+    checkAvailability();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -211,12 +262,13 @@ export function App() {
 
     queueRef.current = queue;
 
+    let isCancelled = false;
+
     // Load persisted comments from IndexedDB
     getAllComments()
       .then((loaded) => {
-        if (loaded.length > 0) {
+        if (!isCancelled && loaded.length > 0) {
           queue.loadComments(loaded);
-          setComments(loaded);
         }
       })
       .catch((err) => {
@@ -224,6 +276,8 @@ export function App() {
       });
 
     return () => {
+      isCancelled = true;
+      queue.pause();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
@@ -268,7 +322,8 @@ export function App() {
         setDeviceDownloadProgress(Math.round(progress * 100));
       });
       setIsDeviceReady(true);
-      showToast('success', 'On-device Gemma 4 model initialized.');
+      setDeviceAvailability('ready');
+      showToast('success', 'On-device model initialized and ready.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(`Device initialization failed: ${msg}`);
@@ -843,24 +898,33 @@ export function App() {
             <span>Cloud Consent: {hasConsented ? 'Granted' : 'Off (Local Only)'}</span>
           </TactileButton>
 
-          {/* Accurate Gemma Status */}
+          {/* Section 1.8: Accurate On-Device Model Status */}
           <span
             className={`status-pill ${
-              !hasLocalSupport
+              deviceAvailability === 'unavailable'
                 ? 'status-pill--gemma-unsupported'
-                : isDeviceReady
+                : isDeviceReady || deviceAvailability === 'ready'
                   ? 'status-pill--gemma-ready'
                   : 'status-pill--gemma-idle'
             }`}
             title={
-              !hasLocalSupport
-                ? 'Prompt API not detected. Enable chrome://flags/#gemma4-for-built-in-ai in Chrome 158+.'
-                : isDeviceReady
-                  ? 'Gemma 4 model initialized and ready.'
-                  : 'Gemma 4 detected. Click Init Local Gemma to initialize.'
+              deviceAvailability === 'unavailable'
+                ? 'On-device Prompt API not available. Enable chrome://flags/#gemma4-for-built-in-ai in Chrome 158+.'
+                : isDeviceReady || deviceAvailability === 'ready'
+                  ? 'On-device model initialized and ready.'
+                  : deviceAvailability === 'downloading' || isInitializingDevice
+                    ? 'On-device model is currently downloading.'
+                    : 'On-device model available for download. Click Initialize to download and load.'
             }
           >
-            Gemma: {!hasLocalSupport ? 'Unsupported' : isDeviceReady ? 'Ready' : 'Not Initialized'}
+            On-Device:{' '}
+            {deviceAvailability === 'unavailable'
+              ? 'Unavailable'
+              : isDeviceReady || deviceAvailability === 'ready'
+                ? 'Ready'
+                : deviceAvailability === 'downloading' || isInitializingDevice
+                  ? 'Downloading'
+                  : 'Downloadable'}
           </span>
 
           {hasLocalSupport && !isDeviceReady && (
@@ -872,7 +936,7 @@ export function App() {
             >
               {isInitializingDevice
                 ? `Loading ${deviceDownloadProgress || 0}%`
-                : 'Init Local Gemma'}
+                : 'Initialize On-Device Model'}
             </TactileButton>
           )}
 
@@ -1388,7 +1452,7 @@ export function App() {
                               {comment.source && (
                                 <span>
                                   Source:{' '}
-                                  {comment.source === 'on_device' ? 'Local Gemma' : 'Cloud Gemini'}
+                                  {comment.source === 'on_device' ? 'On-Device Model' : 'Cloud Gemini'}
                                 </span>
                               )}
                               {comment.latencyMs !== undefined && (
