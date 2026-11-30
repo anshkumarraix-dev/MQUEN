@@ -116,21 +116,21 @@ export async function classifyComment(
 ): Promise<ModerationClassificationResult> {
   const hasLocal = hasLocalLanguageModelSupport();
 
+  // Determine inference mode
+  const effectiveMode = !hasConsented
+    ? InferenceMode.ONLY_ON_DEVICE
+    : routeToInferenceMode(route);
+
   // Guardrail 1: If cloud consent is OFF and route demands cloud, abort immediately
   if (!hasConsented && route === 'only_cloud') {
     throw new Error('device_unavailable: Cloud consent is off. Cloud inference is disallowed.');
   }
 
-  // Guardrail 2: If cloud consent is OFF and browser has no on-device model support,
+  // Guardrail 2: If mode requires on-device and browser lacks on-device LanguageModel,
   // abort immediately. Calling Firebase AI would silently fall back to cloud!
-  if (!hasConsented && !hasLocal) {
-    throw new Error('device_unavailable: On-device LanguageModel is not supported in this browser, and Cloud Consent is off.');
+  if (!hasLocal && (effectiveMode === InferenceMode.ONLY_ON_DEVICE || !hasConsented)) {
+    throw new Error('device_unavailable: On-device LanguageModel is not supported in this browser.');
   }
-
-  // Determine inference mode
-  const effectiveMode = !hasConsented
-    ? InferenceMode.ONLY_ON_DEVICE
-    : routeToInferenceMode(route);
 
   // Apply PII masking choke point to protect privacy
   const processedText = maskCloudPayload(commentText);
@@ -181,18 +181,19 @@ export async function explainComment(
 ): Promise<{ sentence: string; source: Source; latencyMs: number }> {
   const hasLocal = hasLocalLanguageModelSupport();
 
-  if (!hasConsented && !hasLocal) {
-    throw new Error('device_unavailable: On-device model not supported and cloud consent is off. Cannot explain.');
-  }
+  const effectiveMode = !hasConsented
+    ? InferenceMode.ONLY_ON_DEVICE
+    : routeToInferenceMode(route);
 
-  // Also block if consent was revoked (re-check at call time)
+  // Guardrail 1: If cloud consent is OFF and route demands cloud, abort immediately
   if (!hasConsented && route === 'only_cloud') {
     throw new Error('device_unavailable: Cloud consent is off. Cannot explain via cloud.');
   }
 
-  const effectiveMode = !hasConsented
-    ? InferenceMode.ONLY_ON_DEVICE
-    : routeToInferenceMode(route);
+  // Guardrail 2: If mode requires on-device and browser lacks on-device LanguageModel, abort
+  if (!hasLocal && (effectiveMode === InferenceMode.ONLY_ON_DEVICE || !hasConsented)) {
+    throw new Error('device_unavailable: On-device LanguageModel is not supported in this browser.');
+  }
 
   const processedText = maskCloudPayload(commentText);
   const processedRules = rules.map(maskCloudPayload);

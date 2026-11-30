@@ -1,32 +1,50 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, Page, Locator } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const REPO_ROOT = path.resolve(process.cwd());
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function trackRuntimeErrors(page: Page): () => void {
-  const errors: string[] = [];
+interface SeedComment {
+  id: string;
+  text: string;
+  status: 'queued' | 'waiting_network' | 'running' | 'needs_review' | 'approved' | 'removed' | 'failed';
+  route?: 'prefer_device' | 'only_device' | 'only_cloud' | 'wait' | 'manual';
+  routeReason?: string;
+  modelLabel?: 'ok' | 'spam' | 'insult' | 'rule_break' | 'unsure' | 'invalid';
+  humanLabel?: 'ok' | 'spam' | 'insult' | 'rule_break' | 'unsure';
+  source?: 'on_device' | 'in_cloud';
+  latencyMs?: number;
+  attempts: number;
+  explanation?: string;
+  errorCode?: string;
+  rulesVersion: number;
+  createdAt: number;
+}
+
+function attachRuntimeErrorTrap(page: Page) {
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
 
   page.on('pageerror', (err) => {
-    errors.push(`pageerror: ${err.message}`);
+    pageErrors.push(err.message);
   });
 
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
-      errors.push(`console.error: ${msg.text()}`);
+      consoleErrors.push(msg.text());
     }
   });
 
-  return () => {
-    expect(errors, `Unexpected runtime/console errors:\n${errors.join('\n')}`).toEqual([]);
+  return {
+    assertZeroErrors: () => {
+      expect(pageErrors, `Unexpected pageerror(s): ${pageErrors.join(' | ')}`).toEqual([]);
+      expect(consoleErrors, `Unexpected console.error(s): ${consoleErrors.join(' | ')}`).toEqual([]);
+    }
   };
 }
 
-async function seedIndexedDbComments(
-  page: Page,
-  records: Array<Record<string, unknown>>
-): Promise<void> {
+async function seedIndexedDbComments(page: Page, comments: SeedComment[]): Promise<void> {
   await page.evaluate(async (items) => {
     await new Promise<void>((resolve, reject) => {
       const req = indexedDB.open('mquen_local_db', 1);
@@ -49,857 +67,1117 @@ async function seedIndexedDbComments(
           db.close();
           resolve();
         };
-        tx.onerror = () => reject(tx.error || new Error('IndexedDB seed transaction failed'));
+        tx.onerror = () => reject(tx.error || new Error('Failed to seed IndexedDB'));
       };
-      req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+      req.onerror = () => reject(req.error || new Error('Failed to open IndexedDB'));
     });
-  }, records);
+  }, comments);
 }
 
-function collectFilesRecursive(dir: string): string[] {
+function parseCsvMatrix(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentField = '';
+  let insideQuotes = false;
+
+  for (let i = 0; i < csvText.length; i++) {
+    const char = csvText[i];
+    const nextChar = csvText[i + 1];
+
+    if (char === '"') {
+      if (insideQuotes && nextChar === '"') {
+        currentField += '"';
+        i++;
+      } else {
+        insideQuotes = !insideQuotes;
+      }
+    } else if (char === ',' && !insideQuotes) {
+      currentRow.push(currentField);
+      currentField = '';
+    } else if ((char === '\r' || char === '\n') && !insideQuotes) {
+      if (char === '\r' && nextChar === '\n') {
+        i++;
+      }
+      currentRow.push(currentField);
+      rows.push(currentRow);
+      currentRow = [];
+      currentField = '';
+    } else {
+      currentField += char;
+    }
+  }
+
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField);
+    rows.push(currentRow);
+  }
+
+  return rows;
+}
+
+function listTsFilesRecursive(dir: string): string[] {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
   const results: string[] = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...collectFilesRecursive(full));
-    } else if (entry.isFile()) {
+      results.push(...listTsFilesRecursive(full));
+    } else if (entry.isFile() && /\.(ts|tsx)$/.test(entry.name)) {
       results.push(full);
     }
   }
   return results;
 }
 
-test.describe('F1: R1 Competitive Audit Deliverables & PNG Integrity', () => {
-  test('verifies docs/competitive-audit.md and all 6 platform PNG screenshots', () => {
+async function assertModalLifecycle(
+  page: Page,
+  trigger: Locator,
+  titleId: string,
+  closeMethod: 'escape' | 'backdrop'
+) {
+  await trigger.focus();
+  await trigger.click();
+
+  const dialog = page.locator('[role="dialog"][aria-modal="true"]');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator(`#${titleId}`)).toBeVisible();
+
+  // Wait for AccessibleModal's requestAnimationFrame initial focus
+  await expect
+    .poll(async () => page.evaluate(() => Boolean(document.activeElement?.closest('[role="dialog"]'))))
+    .toBe(true);
+
+  // Tab and Shift+Tab keep focus trapped inside dialog
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press('Tab');
+    const inside = await page.evaluate(() => Boolean(document.activeElement?.closest('[role="dialog"]')));
+    expect(inside).toBe(true);
+  }
+  for (let i = 0; i < 6; i++) {
+    await page.keyboard.press('Shift+Tab');
+    const inside = await page.evaluate(() => Boolean(document.activeElement?.closest('[role="dialog"]')));
+    expect(inside).toBe(true);
+  }
+
+  if (closeMethod === 'escape') {
+    await page.keyboard.press('Escape');
+  } else {
+    await page.mouse.click(4, 4);
+  }
+
+  await expect(dialog).toHaveCount(0);
+  if (closeMethod === 'escape') {
+    // Escape restores focus to the trigger button
+    await expect(trigger).toBeFocused();
+  }
+}
+
+test.describe('MQuen Local R1/R2/R3 Tactile UI & Guardrails E2E', () => {
+  // =========================================================================
+  // 1. R1 Competitive Audit Deliverables & PNG Integrity (Tier 1 + Tier 2)
+  // =========================================================================
+  test('R1: competitive audit covers 6 platforms, gated views, matrix, and 12 valid PNG screenshots', () => {
     const auditPath = path.join(REPO_ROOT, 'docs', 'competitive-audit.md');
     const screenshotsDir = path.join(REPO_ROOT, 'docs', 'screenshots');
 
     expect(fs.existsSync(auditPath)).toBe(true);
-    const auditMd = fs.readFileSync(auditPath, 'utf8');
-    expect(auditMd.trim().length).toBeGreaterThan(500);
+    expect(fs.existsSync(screenshotsDir)).toBe(true);
 
-    // Must document all 6 required platforms, gated/retired views, and MQuen Local comparison
+    const auditContent = fs.readFileSync(auditPath, 'utf8');
+    expect(auditContent.length).toBeGreaterThan(2000);
+
+    // All 6 platforms documented
     const requiredPlatforms = [
-      'Perspective API',
-      'OpenAI Moderation',
+      'Google Perspective API',
+      'OpenAI Moderation API',
       'Azure AI Content Safety',
       'Bodyguard.ai',
       'Besedo / Implio',
       'Discourse AI'
     ];
     for (const platform of requiredPlatforms) {
-      expect(auditMd).toContain(platform);
+      expect(auditContent).toContain(platform);
     }
-    expect(auditMd).toMatch(/Gated|Retired/i);
-    expect(auditMd).toContain('MQuen Local');
 
-    // Extract all markdown screenshot references (screenshots/<name>.png)
-    const linkMatches = Array.from(
-      auditMd.matchAll(/!\[[^\]]*\]\((screenshots\/[^)\s]+\.png)\)/g),
+    // Gated/retired views and comparison matrix documented
+    expect(auditContent).toMatch(/Gated \/ Retired Views|Gated Views|Gated \/ Bot-Protected Views/);
+    expect(auditContent).toContain('Feature & UI/UX Comparison Matrix vs. MQuen Local');
+
+    // Extract all markdown image links to screenshots/*.png
+    const linkMatches = Array.from(auditContent.matchAll(/!\[[^\]]*\]\((screenshots\/[^)]+\.png)\)/g)).map(
       (m) => m[1]
     );
-    const uniqueRefs = Array.from(new Set(linkMatches));
-    expect(uniqueRefs.length).toBeGreaterThanOrEqual(6);
+    const uniqueLinks = Array.from(new Set(linkMatches));
+    expect(uniqueLinks).toHaveLength(12);
 
-    for (const relPath of uniqueRefs) {
-      const fileName = relPath.replace(/^screenshots\//, '');
-      const absPath = path.join(screenshotsDir, fileName);
-      expect(fs.existsSync(absPath), `Missing referenced screenshot: ${absPath}`).toBe(true);
-      const buf = fs.readFileSync(absPath);
-      expect(buf.byteLength, `Empty screenshot: ${absPath}`).toBeGreaterThan(0);
-      expect(
-        buf.subarray(0, 8).equals(PNG_MAGIC),
-        `Invalid PNG magic header in ${absPath}`
-      ).toBe(true);
+    const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    for (const relLink of uniqueLinks) {
+      const resolved = path.join(REPO_ROOT, 'docs', relLink);
+      expect(fs.existsSync(resolved), `Broken screenshot link: ${relLink}`).toBe(true);
+
+      const stat = fs.statSync(resolved);
+      expect(stat.size, `Screenshot too small: ${relLink}`).toBeGreaterThan(10 * 1024);
+
+      const buf = fs.readFileSync(resolved);
+      expect(buf.subarray(0, 8).equals(pngMagic), `Invalid PNG header: ${relLink}`).toBe(true);
     }
 
-    // Verify every PNG under docs/screenshots/ is referenced in competitive-audit.md
+    // Every PNG file on disk under docs/screenshots/ is referenced in competitive-audit.md
     const diskPngs = fs
       .readdirSync(screenshotsDir)
-      .filter((name) => name.toLowerCase().endsWith('.png'));
-    expect(diskPngs.length).toBeGreaterThanOrEqual(6);
-    for (const png of diskPngs) {
-      expect(uniqueRefs).toContain(`screenshots/${png}`);
-    }
-  });
-});
-
-test.describe('F2: Tactile Ink-Ripple & Spring-Press (TactileButton)', () => {
-  test('spawns and cleans up .tactile-ripple on pointerdown and ignores disabled & right-click', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.goto('/');
-
-    const pauseBtn = page.getByRole('button', { name: 'Pause Queue' });
-    await expect(pauseBtn).toBeVisible();
-
-    const box = await pauseBtn.boundingBox();
-    expect(box).not.toBeNull();
-    const cx = box!.x + box!.width / 2;
-    const cy = box!.y + box!.height / 2;
-
-    // Left pointerdown spawns ripple; mouseup + animation cleans it up
-    await page.mouse.move(cx, cy);
-    await page.mouse.down({ button: 'left' });
-    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(1);
-    await page.mouse.up({ button: 'left' });
-    await expect(pauseBtn.locator('.tactile-ripple')).toHaveCount(0);
-
-    // Right-click must NOT spawn ripples
-    await page.mouse.move(cx, cy);
-    await page.mouse.down({ button: 'right' });
-    await page.mouse.up({ button: 'right' });
-    await expect(pauseBtn.locator('.tactile-ripple')).toHaveCount(0);
-
-    // Disabled TactileButton must NOT spawn ripples
-    await page.getByRole('button', { name: '+ Load 20 Synthetic Samples' }).click();
-    const firstApprove = page.getByRole('button', { name: '✓ Approve' }).first();
-    await firstApprove.click();
-    const disabledApprove = page.locator('button:disabled:has-text("✓ Approve")').first();
-    await expect(disabledApprove).toBeDisabled();
-
-    await disabledApprove.dispatchEvent('pointerdown', { button: 0, bubbles: true });
-    await expect(disabledApprove.locator('.tactile-ripple')).toHaveCount(0);
-
-    assertNoErrors();
+      .filter((f) => f.endsWith('.png'))
+      .map((f) => `screenshots/${f}`);
+    expect(diskPngs.sort()).toEqual([...uniqueLinks].sort());
   });
 
-  test('spawns .tactile-ripple and data-pressed="true" on Space and Enter, then cleans up', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.goto('/');
-
-    const toggleBtn = page.getByRole('button', { name: /Pause Queue|Resume Queue/ });
-    await toggleBtn.focus();
-    await expect(toggleBtn).toBeFocused();
-
-    // Space keydown -> data-pressed="true" + ripple; keyup -> cleanup
-    await page.keyboard.down(' ');
-    await expect(toggleBtn).toHaveAttribute('data-pressed', 'true');
-    await expect(toggleBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(1);
-    await page.keyboard.up(' ');
-    await expect(page.getByRole('button', { name: 'Resume Queue' })).toBeVisible();
-    await expect(toggleBtn.locator('.tactile-ripple')).toHaveCount(0);
-
-    // Enter keydown -> data-pressed="true" + ripple; keyup -> cleanup
-    await page.keyboard.down('Enter');
-    await expect(toggleBtn).toHaveAttribute('data-pressed', 'true');
-    await expect(toggleBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(1);
-    await page.keyboard.up('Enter');
-    await expect(page.getByRole('button', { name: 'Pause Queue' })).toBeVisible();
-    await expect(toggleBtn.locator('.tactile-ripple')).toHaveCount(0);
-
-    assertNoErrors();
-  });
-
-  test('respects prefers-reduced-motion: reduce with 0 ripples and disabled CSS motion', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.emulateMedia({ reducedMotion: 'reduce' });
-    await page.goto('/');
-
-    const reducedMatches = await page.evaluate(
-      () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    );
-    expect(reducedMatches).toBe(true);
-
-    const pauseBtn = page.getByRole('button', { name: 'Pause Queue' });
-    const box = await pauseBtn.boundingBox();
-    expect(box).not.toBeNull();
-
-    // Pointerdown under reduced motion spawns 0 ripples
-    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
-    await page.mouse.down({ button: 'left' });
-    await expect(pauseBtn.locator('.tactile-ripple')).toHaveCount(0);
-    await page.mouse.up({ button: 'left' });
-
-    // Computed CSS animationName & transitionDuration are disabled
-    const styles = await pauseBtn.evaluate((el) => {
-      const cs = getComputedStyle(el);
-      return {
-        animationName: cs.animationName,
-        transitionDuration: cs.transitionDuration
-      };
-    });
-    expect(styles.animationName).toBe('none');
-    expect(styles.transitionDuration).toBe('0s');
-
-    // Keyboard Enter under reduced motion spawns 0 ripples and transform remains none
-    await pauseBtn.focus();
-    await page.keyboard.down('Enter');
-    await expect(pauseBtn.locator('.tactile-ripple')).toHaveCount(0);
-    const pressedTransform = await pauseBtn.evaluate((el) => getComputedStyle(el).transform);
-    expect(pressedTransform).toBe('none');
-    await page.keyboard.up('Enter');
-
-    assertNoErrors();
-  });
-});
-
-test.describe('F3: Interactive Queue Triage & Human-Only Decisions', () => {
-  test('filter chips, search, Reset Filters, and human-only non-auto-decision invariant', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.goto('/');
-
-    // Load 20 synthetic samples
-    await page.getByRole('button', { name: '+ Load 20 Synthetic Samples' }).click();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (20)' })).toBeVisible();
-
-    // Add 1 Devanagari comment via Add / Import Comments modal (routes to manual -> needs_review)
-    await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
-    await page.locator('#paste-comments-textarea').fill('नमस्ते दुनिया');
-    await page.getByRole('button', { name: 'Add to Queue' }).click();
-
-    // Wait for queue processing to settle and verify Needs Review (1)
-    const needsReviewChip = page.getByRole('button', { name: /Needs Review \(1\)/ });
-    await expect(needsReviewChip).toBeVisible();
-    await expect(page.getByRole('button', { name: 'All (21)' })).toHaveAttribute(
-      'aria-pressed',
-      'true'
-    );
-
-    // Human-only guardrail: model NEVER autonomously approves or removes
-    await expect(page.getByRole('button', { name: 'Approved (0)' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Removed (0)' })).toBeVisible();
-
-    // Filter chip: Needs Review (1)
-    await needsReviewChip.click();
-    await expect(needsReviewChip).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (1)' })).toBeVisible();
-    await expect(page.locator('.comment-body-text', { hasText: 'नमस्ते दुनिया' })).toBeVisible();
-
-    // Filter chip: Flagged (0) -> filtered empty state + Reset Filters
-    const flaggedChip = page.getByRole('button', { name: 'Flagged (0)' });
-    await flaggedChip.click();
-    await expect(flaggedChip).toHaveAttribute('aria-pressed', 'true');
-    await expect(
-      page.getByText('No comments match the current filter or search query.')
-    ).toBeVisible();
-    await page.getByRole('button', { name: 'Reset Filters' }).click();
-    await expect(page.getByRole('button', { name: 'All (21)' })).toHaveAttribute(
-      'aria-pressed',
-      'true'
-    );
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (21)' })).toBeVisible();
-
-    // Search filter + no-match Reset Filters
-    const searchBox = page.getByRole('searchbox', { name: 'Search comments' });
-    await searchBox.fill('नमस्ते');
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (1)' })).toBeVisible();
-
-    await searchBox.fill('__no_such_comment_match__');
-    await expect(
-      page.getByText('No comments match the current filter or search query.')
-    ).toBeVisible();
-    await page.getByRole('button', { name: 'Reset Filters' }).click();
-    await expect(searchBox).toHaveValue('');
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (21)' })).toBeVisible();
-
-    assertNoErrors();
-  });
-
-  test('Relabel persists across reload and Batch Triage Bar requires explicit human action', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.goto('/');
-
-    await page.getByRole('button', { name: '+ Load 20 Synthetic Samples' }).click();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (20)' })).toBeVisible();
-
-    // Batch Triage Bar is absent when 0 cards are checked
-    await expect(page.locator('.batch-triage-bar')).toHaveCount(0);
-
-    // Relabel first card and verify status remains non-approved/non-removed and persists via IndexedDB
-    const firstCard = page.locator('.comment-card').first();
-    const firstRelabel = firstCard.getByLabel('Relabel:');
-    const firstSelectId = await firstRelabel.getAttribute('id');
-    expect(firstSelectId).toBeTruthy();
-
-    await firstRelabel.selectOption('spam');
-    await expect(firstRelabel).toHaveValue('spam');
-    await expect(page.getByRole('button', { name: 'Approved (0)' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Removed (0)' })).toBeVisible();
-
-    await page.reload();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (20)' })).toBeVisible();
-    await expect(page.locator(`#${firstSelectId}`)).toHaveValue('spam');
-
-    // Batch Triage Bar mounts when cards are checked
-    const checkboxes = page.locator('.card-select-checkbox');
-    await checkboxes.nth(0).check();
-    await checkboxes.nth(1).check();
-
-    const batchBar = page.locator('.batch-triage-bar');
-    await expect(batchBar).toBeVisible();
-    await expect(batchBar).toContainText('2 comments selected');
-    await expect(batchBar.getByRole('button', { name: 'Approve Selected' })).toBeVisible();
-    await expect(
-      batchBar.getByRole('button', { name: 'Remove Selected (in this app only)' })
-    ).toBeVisible();
-    await expect(batchBar.getByRole('button', { name: 'Clear Selection' })).toBeVisible();
-
-    // Clear Selection unmounts bar without changing decisions
-    await batchBar.getByRole('button', { name: 'Clear Selection' }).click();
-    await expect(batchBar).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Approved (0)' })).toBeVisible();
-
-    // Batch Approve
-    await checkboxes.nth(0).check();
-    await checkboxes.nth(1).check();
-    await batchBar.getByRole('button', { name: 'Approve Selected' }).click();
-    await expect(page.getByRole('status')).toContainText('Approved 2 selected comment(s).');
-    await expect(page.getByRole('button', { name: 'Approved (2)' })).toBeVisible();
-    await expect(batchBar).toHaveCount(0);
-
-    // Batch Remove (in this app only)
-    await checkboxes.nth(0).check();
-    await batchBar.getByRole('button', { name: 'Remove Selected (in this app only)' }).click();
-    await expect(page.getByRole('status')).toContainText(
-      'Removed 1 selected comment(s) in this app only.'
-    );
-    await expect(page.getByRole('button', { name: 'Removed (1)' })).toBeVisible();
-
-    assertNoErrors();
-  });
-
-  test('keyboard triage (j/k/a/r/?) enforces input, select, and modal focus guards', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.goto('/');
-
-    await page.getByRole('button', { name: '+ Load 20 Synthetic Samples' }).click();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (20)' })).toBeVisible();
-
-    // Guard 1: Search input blocks j/k/a/r/?
-    const searchBox = page.getByRole('searchbox', { name: 'Search comments' });
-    await searchBox.focus();
-    await page.keyboard.press('j');
-    await page.keyboard.press('a');
-    await page.keyboard.press('r');
-    await page.keyboard.press('?');
-    await expect(page.locator('#shortcuts-title')).toHaveCount(0);
-    await expect(page.locator('.comment-card--focused[data-focused="true"]')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Approved (0)' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Removed (0)' })).toBeVisible();
-    await searchBox.fill('');
-    await searchBox.blur();
-
-    // Guard 2: Relabel <select> blocks j/a/r/?
-    const firstRelabel = page.locator('.comment-card').first().getByLabel('Relabel:');
-    await firstRelabel.focus();
-    await page.keyboard.press('j');
-    await page.keyboard.press('a');
-    await page.keyboard.press('r');
-    await page.keyboard.press('?');
-    await expect(page.locator('#shortcuts-title')).toHaveCount(0);
-    await expect(page.locator('.comment-card--focused[data-focused="true"]')).toHaveCount(0);
-    await firstRelabel.blur();
-
-    // Guard 3: Open modal blocks shortcuts
-    await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
-    await expect(page.locator('#add-comments-title')).toBeVisible();
-    await page.keyboard.press('j');
-    await page.keyboard.press('a');
-    await page.keyboard.press('r');
-    await page.keyboard.press('?');
-    await expect(page.locator('#shortcuts-title')).toHaveCount(0);
-    await expect(page.locator('.comment-card--focused[data-focused="true"]')).toHaveCount(0);
-    await page.keyboard.press('Escape');
-    await expect(page.locator('#add-comments-title')).toHaveCount(0);
-
-    // Move focus to non-editable body/container
-    await page.locator('#main-content').focus();
-
-    // '?' opens Keyboard Shortcuts modal, Escape closes it
-    await page.keyboard.press('?');
-    await expect(page.locator('#shortcuts-title')).toContainText('Keyboard Triage Shortcuts');
-    await page.keyboard.press('Escape');
-    await expect(page.locator('#shortcuts-title')).toHaveCount(0);
-
-    // 'j' / 'k' navigate focused card; 'a' approves; 'r' removes
-    const cards = page.locator('.comment-card');
-    await page.keyboard.press('j');
-    await expect(cards.nth(0)).toHaveClass(/comment-card--focused/);
-    await expect(cards.nth(0)).toHaveAttribute('data-focused', 'true');
-
-    await page.keyboard.press('j');
-    await expect(cards.nth(1)).toHaveAttribute('data-focused', 'true');
-    await expect(cards.nth(0)).not.toHaveAttribute('data-focused', 'true');
-
-    await page.keyboard.press('k');
-    await expect(cards.nth(0)).toHaveAttribute('data-focused', 'true');
-
-    // Approve focused card with 'a'
-    await page.keyboard.press('a');
-    await expect(page.getByRole('button', { name: 'Approved (1)' })).toBeVisible();
-    await expect(page.getByText('✓ APPROVED').first()).toBeVisible();
-
-    // Focus next card and remove with 'r'
-    await page.keyboard.press('j');
-    await page.keyboard.press('r');
-    await expect(page.getByRole('button', { name: 'Removed (1)' })).toBeVisible();
-    await expect(page.getByText('✕ REMOVED').first()).toBeVisible();
-
-    assertNoErrors();
-  });
-
-  test('Tier 3: recovers stuck running IndexedDB items, filters Flagged, explains, and handles Offline mode', async ({
-    page,
-    context
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.goto('/');
-
-    const now = Date.now();
-    await seedIndexedDbComments(page, [
-      {
-        id: 'seed-running-1',
-        text: 'Recovered previously running comment',
-        status: 'running',
-        attempts: 0,
-        rulesVersion: 1,
-        createdAt: now
-      },
-      {
-        id: 'seed-flagged-1',
-        text: 'Buy cheap crypto signals now at guaranteed profit!',
-        status: 'needs_review',
-        route: 'only_device',
-        routeReason: 'Local classification flagged spam',
-        modelLabel: 'spam',
-        source: 'on_device',
-        latencyMs: 42,
-        attempts: 1,
-        rulesVersion: 1,
-        createdAt: now - 10
-      }
-    ]);
-
-    await page.reload();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (2)' })).toBeVisible();
-
-    // Stuck 'running' item is automatically recovered (never stays stuck in 'Running...')
-    await expect(page.locator('.status-badge--running')).toHaveCount(0);
-
-    // Flagged (1) filter chip surfaces the spam-labeled item
-    const flaggedChip = page.getByRole('button', { name: 'Flagged (1)' });
-    await expect(flaggedChip).toBeVisible();
-    await flaggedChip.click();
-    await expect(flaggedChip).toHaveAttribute('aria-pressed', 'true');
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (1)' })).toBeVisible();
-
-    // On-demand Explain renders cleanly with local fallback notice (0 runtime errors)
-    await page.getByRole('button', { name: 'Explain' }).click();
-    await expect(page.locator('.comment-explanation-box')).toContainText('Reason:');
-
-    // Offline state disables Check in Cloud and updates header + gate guidance
-    await context.setOffline(true);
-    await expect(page.locator('.status-pill--offline')).toContainText('Offline');
-    await expect(page.locator('.gate-guidance-strip')).toContainText('Browser is offline.');
-    await expect(page.getByRole('button', { name: 'Check in Cloud' })).toBeDisabled();
-    await context.setOffline(false);
-    await expect(page.locator('.status-pill--online')).toContainText('Online');
-
-    assertNoErrors();
-  });
-});
-
-test.describe('F4: Purposeful Motion, Modals, Accordion & Toasts', () => {
-  test('Community Rules accordion toggles, adds/deletes rules, caps at 5, and recovers from corrupt JSON', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.goto('/');
-
-    const trigger = page.locator('button.rules-accordion-trigger');
-    const panel = page.locator('#community-rules-panel');
-    const ruleInput = page.locator('#new-rule-input');
-
-    // Starts collapsed with disabled inputs
-    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
-    await expect(panel).toHaveAttribute('aria-hidden', 'true');
-    await expect(ruleInput).toBeDisabled();
-
-    // Click expands accordion and enables input
-    await trigger.click();
-    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
-    await expect(panel).toHaveAttribute('aria-hidden', 'false');
-    await expect(ruleInput).toBeEnabled();
-
-    // Add custom rule -> rulesVersion increments + Re-run Unreviewed offer banner appears
-    await ruleInput.fill('No unsolicited Telegram or Discord invite links');
-    await page.getByRole('button', { name: '+ Add Rule' }).click();
-
-    await expect(trigger).toContainText('Community Rules (v2): 2 active (max 5)');
-    const offerBanner = page.locator('.rules-offer-banner');
-    await expect(offerBanner).toBeVisible();
-    await expect(offerBanner).toContainText('Rules updated (v2)');
-
-    // Clicking Re-run Unreviewed dismisses banner
-    await offerBanner.getByRole('button', { name: 'Re-run Unreviewed' }).click();
-    await expect(offerBanner).toHaveCount(0);
-
-    // Add up to 5 rules -> input hides at max 5
-    for (let i = 3; i <= 5; i++) {
-      await ruleInput.fill(`Custom moderation rule #${i}`);
-      await page.getByRole('button', { name: '+ Add Rule' }).click();
-    }
-    await expect(trigger).toContainText('5 active (max 5)');
-    await expect(ruleInput).toHaveCount(0);
-
-    // Delete 1 rule -> re-enables input and shows offer banner -> Dismiss works
-    await page.getByRole('button', { name: 'Delete Rule' }).first().click();
-    await expect(trigger).toContainText('4 active (max 5)');
-    await expect(ruleInput).toBeVisible();
-    await offerBanner.getByRole('button', { name: 'Dismiss' }).click();
-    await expect(offerBanner).toHaveCount(0);
-
-    // Corrupted mquen_rules localStorage JSON recovers gracefully without errors
-    await page.evaluate(() => {
-      localStorage.setItem('mquen_rules', '{corrupted-json');
-    });
-    await page.reload();
-    await expect(page.locator('button.rules-accordion-trigger')).toContainText('0 active (max 5)');
-
-    assertNoErrors();
-  });
-
-  test('AccessibleModal focus trap, Escape close, and focus restoration across all 4 modals + ToastBanner', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.goto('/');
-
-    // 1. Add / Import Comments Modal: Enter open, focus inside, Shift+Tab / Tab trap, Escape + focus restore
-    const addBtn = page.getByRole('button', { name: '+ Add / Import Comments' });
-    await addBtn.focus();
-    await page.keyboard.press('Enter');
-
-    const addDialog = page.getByRole('dialog');
-    await expect(addDialog).toBeVisible();
-    await expect(addDialog).toHaveAttribute('aria-modal', 'true');
-    await expect(addDialog).toHaveAttribute('aria-labelledby', 'add-comments-title');
-
-    const dismissDialogBtn = addDialog.getByRole('button', { name: 'Dismiss dialog' });
-    const cancelBtn = addDialog.getByRole('button', { name: 'Cancel' });
-    await expect(dismissDialogBtn).toBeFocused();
-
-    // Shift+Tab from first focusable wraps to last enabled focusable (Cancel)
-    await page.keyboard.press('Shift+Tab');
-    await expect(cancelBtn).toBeFocused();
-
-    // Tab from last enabled focusable wraps back to Dismiss dialog
-    await page.keyboard.press('Tab');
-    await expect(dismissDialogBtn).toBeFocused();
-
-    // Escape closes and restores focus to trigger button
-    await page.keyboard.press('Escape');
-    await expect(addDialog).toHaveCount(0);
-    await expect(addBtn).toBeFocused();
-
-    // 2. Cloud Consent Modal: Grant, toast dismiss, reload persistence, Revoke
-    const consentBtn = page.getByRole('button', { name: /Cloud Consent: Off/ });
-    await consentBtn.click();
-    const consentDialog = page.getByRole('dialog');
-    await expect(consentDialog).toHaveAttribute('aria-labelledby', 'consent-title');
-    await consentDialog.getByRole('button', { name: 'I Agree & Enable Cloud' }).click();
-
-    await expect(consentDialog).toHaveCount(0);
-    await expect(page.getByRole('button', { name: /Cloud Consent: Granted/ })).toBeVisible();
-    const statusToast = page.getByRole('status');
-    await expect(statusToast).toContainText('Cloud consent enabled for fallback classification.');
-    await statusToast.getByRole('button', { name: 'Dismiss notification' }).click();
-    await expect(statusToast).toHaveCount(0);
-
-    // Consent persists across reload, then revoke cleanly
-    await page.reload();
-    const grantedBtn = page.getByRole('button', { name: /Cloud Consent: Granted/ });
-    await expect(grantedBtn).toBeVisible();
-    await grantedBtn.click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Revoke Cloud Consent' }).click();
-    await expect(page.getByRole('button', { name: /Cloud Consent: Off/ })).toBeVisible();
-    await expect(page.getByRole('status')).toContainText('Cloud consent revoked.');
-
-    // 3. Clear All Confirmation Modal: Cancel preserves queue, Confirm Clear All clears queue + toast
-    await page.getByRole('button', { name: '+ Load 20 Synthetic Samples' }).click();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (20)' })).toBeVisible();
-
-    const clearBtn = page.getByRole('button', { name: 'Clear All' });
-    await clearBtn.click();
-    const clearDialog = page.getByRole('dialog');
-    await expect(clearDialog).toHaveAttribute('aria-labelledby', 'clear-confirm-title');
-    await clearDialog.getByRole('button', { name: 'Cancel' }).click();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (20)' })).toBeVisible();
-
-    await clearBtn.click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Confirm Clear All' }).click();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (0)' })).toBeVisible();
-    await expect(page.getByRole('status')).toContainText(
-      'Cleared all comments from local IndexedDB.'
-    );
-
-    // 4. Keyboard Shortcuts Modal via header button + Escape focus restoration
-    const shortcutsBtn = page.getByRole('button', { name: 'Keyboard shortcuts' });
-    await shortcutsBtn.focus();
-    await page.keyboard.press('Enter');
-    const shortcutsDialog = page.getByRole('dialog');
-    await expect(shortcutsDialog).toHaveAttribute('aria-labelledby', 'shortcuts-title');
-    await page.keyboard.press('Escape');
-    await expect(shortcutsDialog).toHaveCount(0);
-    await expect(shortcutsBtn).toBeFocused();
-
-    assertNoErrors();
-  });
-});
-
-test.describe('F5: Accessibility, Tap Targets, Responsive Reflow & /eval Benchmark', () => {
-  test('verifies landmarks, skip link, progressbar, >=44px tap targets, and 0 overflow at 1440x900 & 375x812', async ({
-    page
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto('/');
-
-    // Document language, landmarks, single H1, skip link
-    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-    await expect(page.locator('header.app-header')).toHaveCount(1);
-    await expect(page.locator('main#main-content')).toHaveCount(1);
-    await expect(page.locator('h1')).toHaveCount(1);
-    await expect(page.locator('h1')).toContainText('MQuen Local');
-
-    const skipLink = page.locator('a.skip-link[href="#main-content"]');
-    await expect(skipLink).toHaveText('Skip to main content');
-    await skipLink.focus();
-    await expect(skipLink).toBeFocused();
-    await page.keyboard.press('Enter');
-    const activeId = await page.evaluate(() => document.activeElement?.id);
-    expect(activeId).toBe('main-content');
-
-    // Progressbar ARIA contract
-    const progressBar = page.getByRole('progressbar', { name: 'Moderation queue progress' });
-    await expect(progressBar).toHaveAttribute('aria-valuemin', '0');
-    await expect(progressBar).toHaveAttribute('aria-valuemax', '100');
-    const valNow = Number(await progressBar.getAttribute('aria-valuenow'));
-    expect(valNow).toBeGreaterThanOrEqual(0);
-    expect(valNow).toBeLessThanOrEqual(100);
-
-    // #import-comments-file tap target >= 44px inside Add modal
-    await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
-    const fileInputBox = await page.locator('#import-comments-file').boundingBox();
-    expect(fileInputBox).not.toBeNull();
-    expect(fileInputBox!.height).toBeGreaterThanOrEqual(44);
-    await page.keyboard.press('Escape');
-
-    // Load 20 samples and check desktop + mobile overflow and >=44px touch targets
-    await page.getByRole('button', { name: '+ Load 20 Synthetic Samples' }).click();
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (20)' })).toBeVisible();
-
-    for (const vp of [
-      { width: 1440, height: 900 },
-      { width: 375, height: 812 }
-    ]) {
-      await page.setViewportSize(vp);
-      const overflow = await page.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth
-      }));
-      expect(
-        overflow.scrollWidth,
-        `Horizontal overflow in Queue view at ${vp.width}x${vp.height}`
-      ).toBeLessThanOrEqual(overflow.innerWidth);
-    }
-
-    // Verify >=44px tap targets on mobile 375x812
-    const targetSelectors = [
-      '.action-toolbar .tactile-btn',
-      '.filter-chip',
-      '.card-select-label',
-      '.comment-actions__buttons .tactile-btn'
-    ];
-    for (const sel of targetSelectors) {
-      const box = await page.locator(sel).first().boundingBox();
-      expect(box, `Missing boundingBox for ${sel}`).not.toBeNull();
-      expect(box!.height, `Height < 44px for ${sel}`).toBeGreaterThanOrEqual(44);
-    }
-
-    // Navigate to /eval, check single H1, paired labels, zero literal LaTeX '$', and zero overflow
-    await page.getByRole('button', { name: 'Eval Benchmark (/eval)' }).click();
-    await expect(page.locator('h1')).toHaveCount(1);
-    await expect(page.locator('h1#eval-page-title')).toContainText(
-      'In-Browser Evaluation Benchmark (/eval)'
-    );
-    await expect(page.getByLabel('Dataset Split:')).toHaveAttribute('id', 'eval-split-select');
-    await expect(page.getByLabel('Inference Mode:')).toHaveAttribute('id', 'eval-mode-select');
-
-    const evalMainText = await page.locator('main#main-content').innerText();
-    expect(evalMainText).not.toMatch(/\$\\(?:ge|le)|\\ge\b|\\le\b/);
-
-    for (const vp of [
-      { width: 375, height: 812 },
-      { width: 1440, height: 900 }
-    ]) {
-      await page.setViewportSize(vp);
-      const overflow = await page.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth
-      }));
-      expect(
-        overflow.scrollWidth,
-        `Horizontal overflow in /eval view at ${vp.width}x${vp.height}`
-      ).toBeLessThanOrEqual(overflow.innerWidth);
-    }
-
-    await page.getByRole('button', { name: '← Back to Queue' }).first().click();
-    await expect(page.locator('h1')).toContainText('MQuen Local');
-
-    assertNoErrors();
-  });
-
-  test('Tier 4: runs /eval benchmark on tune split (ONLY_ON_DEVICE) and exercises clipboard copy status & error toasts', async ({
-    page,
-    context
-  }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-    await page.goto('/');
-
-    await page.getByRole('button', { name: 'Eval Benchmark (/eval)' }).click();
-    await page.getByLabel('Dataset Split:').selectOption('tune');
-    await page.getByLabel('Inference Mode:').selectOption('only_on_device');
-
-    await page.getByRole('button', { name: 'Run Benchmark' }).click();
-
-    await expect(page.getByRole('status')).toContainText('Benchmark finished for 30 comments.');
-    await expect(page.getByText('Accuracy (95% Wilson)')).toBeVisible();
-    await expect(page.getByRole('heading', { name: 'Generated RESULTS.md Preview' })).toBeVisible();
-    await expect(page.locator('.eval-preview-pre')).toContainText('# MQuen Local');
-
-    // Copy success -> role="status"
-    const copyBtn = page.getByRole('button', { name: 'Copy Markdown to Clipboard' });
-    await copyBtn.click();
-    await expect(page.getByRole('status')).toContainText('RESULTS.md copied to clipboard.');
-
-    // Copy rejection -> role="alert"
-    await page.evaluate(() => {
-      Object.defineProperty(navigator, 'clipboard', {
-        configurable: true,
-        value: {
-          writeText: () => Promise.reject(new Error('Clipboard write denied by policy'))
-        }
-      });
-    });
-    await copyBtn.click();
-    await expect(page.getByRole('alert').filter({ hasText: 'Copy failed:' })).toBeVisible();
-
-    assertNoErrors();
-  });
-});
-
-test.describe('F6: Security & AGENTS.md Guardrails', () => {
-  test('static R3 scan confirms pure src/core and zero unsafe DOM/mock/secret patterns in src/', () => {
+  // =========================================================================
+  // 2. R3 Static Repository Guardrails (Tier 2)
+  // =========================================================================
+  test('R3: src/core has zero external/DOM imports and src has zero unsafe DOM or mockMode', () => {
     const coreDir = path.join(REPO_ROOT, 'src', 'core');
-    const coreFiles = fs
-      .readdirSync(coreDir)
-      .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'));
-    expect(coreFiles.length).toBeGreaterThan(0);
+    const srcDir = path.join(REPO_ROOT, 'src');
 
-    const forbiddenCoreImport = /from\s+['"](?:firebase|react|vite)[^'"]*['"]/;
-    const forbiddenCoreBrowserApi = /\b(?:window|document|navigator|indexedDB|localStorage)\s*\./;
+    const coreFiles = listTsFilesRecursive(coreDir).filter((f) => !f.endsWith('.test.ts'));
+    expect(coreFiles.length).toBeGreaterThanOrEqual(8);
+
     for (const file of coreFiles) {
-      const content = fs.readFileSync(path.join(coreDir, file), 'utf8');
-      expect(content, `Forbidden external import in src/core/${file}`).not.toMatch(
-        forbiddenCoreImport
-      );
-      expect(content, `Forbidden browser global access in src/core/${file}`).not.toMatch(
-        forbiddenCoreBrowserApi
-      );
+      const content = fs.readFileSync(file, 'utf8');
+      const importLines = content.match(/^\s*import\s+[\s\S]*?from\s+['"][^'"]+['"]/gm) || [];
+      for (const imp of importLines) {
+        expect(imp, `Disallowed import in ${file}`).not.toMatch(/['"](firebase|react|vite)/);
+        expect(imp, `Non-relative import in src/core: ${file}`).toMatch(/from\s+['"]\.\//);
+      }
+      expect(content, `Browser global window. in ${file}`).not.toMatch(/\bwindow\./);
+      expect(content, `Browser global document. in ${file}`).not.toMatch(/\bdocument\./);
+      expect(content, `Browser global navigator. in ${file}`).not.toMatch(/\bnavigator\./);
+      expect(content, `DOM/Storage API in ${file}`).not.toMatch(/\b(localStorage|indexedDB)\b/);
     }
 
-    const srcFiles = collectFilesRecursive(path.join(REPO_ROOT, 'src')).filter((f) =>
-      /\.(ts|tsx)$/.test(f)
-    );
-    for (const filePath of srcFiles) {
-      const content = fs.readFileSync(filePath, 'utf8');
-      expect(content, `Forbidden dangerouslySetInnerHTML in ${filePath}`).not.toContain(
-        'dangerouslySetInnerHTML'
-      );
-      expect(content, `Forbidden innerHTML in ${filePath}`).not.toContain('innerHTML');
-      expect(content, `Forbidden mockMode in ${filePath}`).not.toContain('mockMode');
-      expect(content, `Potential hardcoded API key in ${filePath}`).not.toMatch(/AIza[0-9A-Za-z_-]{20,}/);
+    const allSrcFiles = listTsFilesRecursive(srcDir).filter((f) => !f.endsWith('.test.ts'));
+    for (const file of allSrcFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      expect(content, `dangerouslySetInnerHTML found in ${file}`).not.toContain('dangerouslySetInnerHTML');
+      expect(content, `innerHTML found in ${file}`).not.toMatch(/\binnerHTML\b/);
+      expect(content, `mockMode found in ${file}`).not.toMatch(/\bmockMode\b/);
     }
   });
 
-  test('renders XSS payloads strictly as plain text and sanitizes CSV export against formula injection', async ({
+  // =========================================================================
+  // 3. R3 XSS Plain-Text Rendering & Human-Only Final Decision (Tier 2 + Tier 4)
+  // =========================================================================
+  test('R3: untrusted XSS payloads render strictly as plain text and model never approves/removes autonomously', async ({
     page
   }) => {
-    const assertNoErrors = trackRuntimeErrors(page);
+    test.slow();
+    const trap = attachRuntimeErrorTrap(page);
     await page.addInitScript(() => {
       (window as unknown as { __xss?: number }).__xss = undefined;
     });
     await page.goto('/');
 
-    // Empty-queue Export CSV guard
-    await page.getByRole('button', { name: 'Export CSV' }).click();
-    await expect(page.getByRole('status')).toContainText('Queue is empty. Nothing to export.');
+    const xssPayload1 = '<img src=x onerror="window.__xss=1">';
+    const xssPayload2 = '<script>window.__xss=2</script>';
 
-    // Invalid/empty CSV file upload shows warning toast
     await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
-    await page.locator('#import-comments-file').setInputFiles({
-      name: 'empty.csv',
-      mimeType: 'text/csv',
-      buffer: Buffer.from('id,text\n', 'utf8')
-    });
-    await expect(page.getByRole('status')).toContainText('No valid comments found in file.');
-
-    // Paste XSS + CSV formula-injection payloads
-    const xssPayload = '<img src=x onerror=window.__xss=1><script>window.__xss=2</script>';
-    const formulaPayloads = [
-      xssPayload,
-      '=CMD("calc")',
-      '+1234',
-      '-2+3',
-      '@SUM(1,2)'
-    ];
-    await page.locator('#paste-comments-textarea').fill(formulaPayloads.join('\n'));
+    await page.getByLabel('Comments (one per line):').fill(`${xssPayload1}\n${xssPayload2}`);
     await page.getByRole('button', { name: 'Add to Queue' }).click();
 
-    await expect(page.getByRole('heading', { name: 'Moderation Queue (5)' })).toBeVisible();
+    await expect(page.getByRole('status')).toContainText(/(Added|Accepted) 2 comment\(s\)/);
 
-    // Literal XSS text visible; 0 child <img> or <script>; window.__xss remains undefined
-    const xssCardText = page.locator('.comment-body-text', { hasText: xssPayload });
-    await expect(xssCardText).toBeVisible();
+    const bodyNodes = page.locator('.comment-body-text');
+    await expect(bodyNodes).toHaveCount(2);
+    await expect(bodyNodes.filter({ hasText: xssPayload1 })).toHaveCount(1);
+    await expect(bodyNodes.filter({ hasText: xssPayload2 })).toHaveCount(1);
     await expect(page.locator('.comment-body-text img, .comment-body-text script')).toHaveCount(0);
-    const xssValue = await page.evaluate(() => (window as unknown as { __xss?: number }).__xss);
-    expect(xssValue).toBeUndefined();
 
-    // Export CSV and verify 13 exact headers + formula-injection apostrophe prefixing
+    const xssFlag = await page.evaluate(() => (window as unknown as { __xss?: number }).__xss);
+    expect(xssFlag).toBeUndefined();
+
+    // Human-only final decision invariant: add 1 Devanagari + load 20 synthetic samples
+    await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
+    await page.getByLabel('Comments (one per line):').fill('यह एक परीक्षण टिप्पणी है');
+    await page.getByRole('button', { name: 'Add to Queue' }).click();
+    await page.getByRole('button', { name: '+ Load 20 Synthetic Samples' }).click();
+
+    await expect(page.getByRole('button', { name: /All \(23\)/ })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Needs Review \(1\)/ })).toBeVisible({ timeout: 20000 });
+
+    // Wait for queue processing to finish (Queued: 0 and Running: 0)
+    await expect(page.getByText('Moderation Queue (23)')).toBeVisible();
+    await expect(page.locator('.quick-stats-row')).toContainText('Queued: 0', { timeout: 70000 });
+    await expect(page.locator('.quick-stats-row')).toContainText('Running: 0', { timeout: 70000 });
+
+    await expect(page.getByRole('button', { name: 'Approved (0)' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Removed (0)' })).toBeVisible();
+
+    trap.assertZeroErrors();
+  });
+
+  // =========================================================================
+  // 4. R3 CSV Formula Sanitization on Export, Headers & Empty Guard (Tier 2 + Tier 4)
+  // =========================================================================
+  test('R3: empty Export CSV warns cleanly; populated export preserves 13 headers, human triage, and escapes = + - @ tab', async ({
+    page
+  }) => {
+    const trap = attachRuntimeErrorTrap(page);
+    await page.goto('/');
+
+    // Empty-queue Export CSV warning toast and no download triggered
+    let emptyDownloadTriggered = false;
+    page.once('download', () => {
+      emptyDownloadTriggered = true;
+    });
+    await page.getByRole('button', { name: 'Export CSV' }).click();
+    const emptyToast = page.getByRole('status');
+    await expect(emptyToast).toContainText('Queue is empty. Nothing to export.');
+    expect(emptyDownloadTriggered).toBe(false);
+    await emptyToast.getByRole('button', { name: 'Dismiss notification' }).click();
+
+    // Paste 4 formula-injection payloads via UI modal, plus seed \tmal via IndexedDB
+    // (because textarea/CSV import trims leading whitespace per csv.ts/App.tsx)
+    await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
+    await page
+      .getByLabel('Comments (one per line):')
+      .fill('=CMD()\n+1\n-2\n@SUM(1,2)');
+    await page.getByRole('button', { name: 'Add to Queue' }).click();
+    await expect(page.getByText('Moderation Queue (4)')).toBeVisible();
+
+    await seedIndexedDbComments(page, [
+      {
+        id: 'formula-tab-1',
+        text: '\tmal',
+        status: 'needs_review',
+        route: 'manual',
+        routeReason: 'Seeded formula tab test',
+        modelLabel: 'ok',
+        attempts: 0,
+        rulesVersion: 1,
+        createdAt: Date.now() + 1000
+      }
+    ]);
+    await page.reload();
+    await expect(page.getByText('Moderation Queue (5)')).toBeVisible();
+    await expect(page.locator('.quick-stats-row')).toContainText('Queued: 0', { timeout: 20000 });
+    await expect(page.locator('.quick-stats-row')).toContainText('Running: 0', { timeout: 20000 });
+
+    // Perform human Approve, Remove, and Relabel on items
+    const cardEq = page.locator('.comment-card', { hasText: '=CMD()' });
+    await cardEq.getByRole('button', { name: '✓ Approve' }).click();
+    await expect(cardEq).toContainText('✓ APPROVED');
+
+    const cardPlus = page.locator('.comment-card', { hasText: '+1' });
+    await cardPlus.getByRole('button', { name: /Remove/ }).click();
+    await expect(cardPlus).toContainText('✕ REMOVED');
+
+    const cardMinus = page.locator('.comment-card', { hasText: '-2' });
+    await cardMinus.getByLabel('Relabel:').selectOption('spam');
+    await expect(cardMinus.getByLabel('Relabel:')).toHaveValue('spam');
+
     const downloadPromise = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Export CSV' }).click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe('mquen_moderation_export.csv');
 
-    const stream = await download.createReadStream();
-    const chunks: Buffer[] = [];
-    for await (const chunk of stream) {
-      chunks.push(Buffer.from(chunk));
-    }
-    const csvOut = Buffer.concat(chunks).toString('utf8');
-    const lines = csvOut.trim().split('\n');
-    expect(lines[0]).toBe(
-      'id,text,status,route,routeReason,modelLabel,humanLabel,source,latencyMs,attempts,explanation,rulesVersion,createdAt'
-    );
-    expect(csvOut).toContain(`"'=CMD(""calc"")"`);
-    expect(csvOut).toContain(`"'+1234"`);
-    expect(csvOut).toContain(`"'-2+3"`);
-    expect(csvOut).toContain(`"'@SUM(1,2)"`);
+    const downloadPath = await download.path();
+    expect(downloadPath).toBeTruthy();
+    const csvRaw = fs.readFileSync(downloadPath!, 'utf8');
 
-    assertNoErrors();
+    const matrix = parseCsvMatrix(csvRaw);
+    expect(matrix[0]).toEqual([
+      'id',
+      'text',
+      'status',
+      'route',
+      'routeReason',
+      'modelLabel',
+      'humanLabel',
+      'source',
+      'latencyMs',
+      'attempts',
+      'explanation',
+      'rulesVersion',
+      'createdAt'
+    ]);
+    expect(matrix).toHaveLength(6);
+
+    const byText = new Map(matrix.slice(1).map((row) => [row[1], row]));
+    expect(byText.get("'=CMD()")?.[2]).toBe('approved');
+    expect(byText.get("'+1")?.[2]).toBe('removed');
+    expect(byText.get("'-2")?.[6]).toBe('spam');
+    expect(byText.get("'-2")?.[11]).toBe('1');
+    expect(byText.has("'@SUM(1,2)")).toBe(true);
+    expect(byText.has("'\tmal")).toBe(true);
+
+    trap.assertZeroErrors();
+  });
+
+  // =========================================================================
+  // 5. R3 Offline/Online, Cloud Consent Persistence, Corrupt Rules & Stuck Running Recovery (Tier 3)
+  // =========================================================================
+  test('R3: Offline/Online switching, Cloud Consent persistence, corrupt mquen_rules resilience, and stuck running recovery', async ({
+    page,
+    context
+  }) => {
+    const trap = attachRuntimeErrorTrap(page);
+    await page.goto('/');
+
+    // Grant Cloud Consent -> active in session, and Section 1.8 resets to Off on reload
+    await page.getByRole('button', { name: /Cloud Consent: Off/ }).click();
+    await page.getByRole('button', { name: 'I Agree & Enable Cloud' }).click();
+    await expect(page.getByRole('status')).toContainText('Cloud consent enabled');
+    await expect(page.getByRole('button', { name: /Cloud Consent: Granted/ })).toBeVisible();
+
+    // Revoke Cloud Consent in-session
+    await page.getByRole('button', { name: /Cloud Consent: Granted/ }).click();
+    await page.getByRole('button', { name: 'Revoke Cloud Consent' }).click();
+    await expect(page.getByRole('button', { name: /Cloud Consent: Off/ })).toBeVisible();
+
+    // Grant again, then verify reload resets Cloud Consent to Off by default (Section 1.8)
+    await page.getByRole('button', { name: /Cloud Consent: Off/ }).click();
+    await page.getByRole('button', { name: 'I Agree & Enable Cloud' }).click();
+    await expect(page.getByRole('button', { name: /Cloud Consent: Granted/ })).toBeVisible();
+
+    await seedIndexedDbComments(page, [
+      {
+        id: 'offline-check-1',
+        text: 'ऑनलाइन परीक्षण टिप्पणी',
+        status: 'needs_review',
+        route: 'manual',
+        attempts: 0,
+        rulesVersion: 1,
+        createdAt: Date.now()
+      }
+    ]);
+    await page.reload();
+    await expect(page.getByRole('button', { name: /Cloud Consent: Off/ })).toBeVisible();
+
+    const checkCloudBtn = page.getByRole('button', { name: 'Check in Cloud' }).first();
+    await expect(checkCloudBtn).toBeEnabled();
+
+    await context.setOffline(true);
+    await expect(page.locator('.status-pill--offline')).toContainText('Offline');
+    await expect(page.locator('.gate-guidance-strip')).toContainText('Browser is offline.');
+    await expect(checkCloudBtn).toBeDisabled();
+
+    await context.setOffline(false);
+    await expect(page.locator('.status-pill--online')).toContainText('Online');
+    await expect(checkCloudBtn).toBeEnabled();
+
+    // Corrupted mquen_rules JSON resilience + stuck 'running' IndexedDB recovery
+    await page.evaluate(() => {
+      localStorage.setItem('mquen_rules', '{broken-json');
+    });
+    await seedIndexedDbComments(page, [
+      {
+        id: 'stuck-running-1',
+        text: 'यह अटका हुआ कमेंट है',
+        status: 'running',
+        route: 'manual',
+        attempts: 1,
+        rulesVersion: 1,
+        createdAt: Date.now() + 500
+      }
+    ]);
+
+    await page.reload();
+
+    // Corrupted mquen_rules recovers cleanly to 0 active rules without error
+    await expect(page.getByRole('button', { name: /Community Rules \(v1\): 0 active/ })).toBeVisible();
+
+    // Stuck 'running' record recovered via getAllComments() -> queued -> needs_review (0 running)
+    await expect(page.locator('.quick-stats-row')).toContainText('Running: 0');
+    await expect(page.getByRole('button', { name: 'Needs Review (2)' })).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('.status-badge--running')).toHaveCount(0);
+
+    // Additional malformed mquen_rules localStorage shapes recover cleanly
+    await page.evaluate(() => {
+      localStorage.setItem('mquen_rules', '{"not":"an-array"}');
+    });
+    await page.reload();
+    await expect(page.getByRole('button', { name: /Community Rules.*0 active/ })).toBeVisible();
+
+    await page.evaluate(() => {
+      localStorage.setItem('mquen_rules', '[123, null, "valid rule"]');
+    });
+    await page.reload();
+    const validRuleBtn = page.getByRole('button', { name: /Community Rules.*1 active/ });
+    await expect(validRuleBtn).toBeVisible();
+    await validRuleBtn.click();
+    await expect(page.locator('#community-rules-panel')).toContainText('valid rule');
+
+    trap.assertZeroErrors();
+  });
+
+  // =========================================================================
+  // 6. R2 TactileButton Pointer, Keyboard & Reduced-Motion Physics (Tier 1 + Tier 2)
+  // =========================================================================
+  test('R2: TactileButton spawns ripples on pointerdown/Enter/Space, blocks disabled/right-click, and obeys prefers-reduced-motion', async ({
+    page
+  }) => {
+    const trap = attachRuntimeErrorTrap(page);
+    await page.goto('/');
+
+    // Load 1 comment so we also have a disabled button after approval
+    await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
+    await page.getByLabel('Comments (one per line):').fill('यह स्पर्श परीक्षण टिप्पणी है');
+    await page.getByRole('button', { name: 'Add to Queue' }).click();
+
+    const pauseBtn = page.locator('.action-toolbar button').nth(3);
+    await expect(pauseBtn).toContainText('Pause Queue');
+
+    // Pointerdown ripple + cleanup
+    const box = await pauseBtn.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+    await page.mouse.down({ button: 'left' });
+    const pointerRipple = pauseBtn.locator('.tactile-ripple[data-ripple="true"]');
+    await expect(pointerRipple).toHaveCount(1);
+    await expect(pointerRipple).toHaveAttribute('aria-hidden', 'true');
+    await page.mouse.up({ button: 'left' });
+    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(0, { timeout: 2000 });
+
+    // Right-click must NOT spawn ripple
+    await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2, { button: 'right' });
+    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(0);
+
+    // Keyboard Space & Enter spawn ripple + data-pressed="true" and clean up
+    await pauseBtn.focus();
+    await page.keyboard.down(' ');
+    await expect(pauseBtn).toHaveAttribute('data-pressed', 'true');
+    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(1);
+    await page.keyboard.up(' ');
+    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(0, { timeout: 2000 });
+
+    await pauseBtn.focus();
+    await page.keyboard.down('Enter');
+    await expect(pauseBtn).toHaveAttribute('data-pressed', 'true');
+    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(1);
+    await page.keyboard.up('Enter');
+    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(0, { timeout: 2000 });
+
+    // Disabled button must NOT spawn ripple
+    const approveBtn = page.getByRole('button', { name: '✓ Approve' }).first();
+    await approveBtn.click();
+    await expect(approveBtn).toBeDisabled();
+    await approveBtn.dispatchEvent('pointerdown', { button: 0, pointerType: 'mouse' });
+    await expect(approveBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(0);
+
+    // Reduced-motion mode: 0 ripples, animationName === 'none', transitionDuration === '0s', transform === 'none'
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await pauseBtn.focus();
+    await page.keyboard.down(' ');
+    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(0);
+    const reducedStyles = await pauseBtn.evaluate((el) => {
+      const cs = window.getComputedStyle(el);
+      return {
+        animationName: cs.animationName,
+        transitionDuration: cs.transitionDuration,
+        transform: cs.transform
+      };
+    });
+    expect(reducedStyles.animationName).toBe('none');
+    expect(reducedStyles.transitionDuration).toBe('0s');
+    expect(reducedStyles.transform).toBe('none');
+    await page.keyboard.up(' ');
+
+    await pauseBtn.dispatchEvent('pointerdown', { button: 0, pointerType: 'mouse' });
+    await expect(pauseBtn.locator('.tactile-ripple[data-ripple="true"]')).toHaveCount(0);
+
+    trap.assertZeroErrors();
+  });
+
+  // =========================================================================
+  // 7. R2 Queue Filters, Search, Relabel, Batch Triage & Keyboard Triage (Tier 1-4)
+  // =========================================================================
+  test('R2: filter chips, search + Reset Filters, Relabel persistence, Batch Triage Bar, and keyboard shortcuts + guards', async ({
+    page
+  }) => {
+    const trap = attachRuntimeErrorTrap(page);
+    await page.goto('/');
+
+    const now = Date.now();
+    await seedIndexedDbComments(page, [
+      {
+        id: 'seed-flagged',
+        text: 'Buy crypto signals fast!!!',
+        status: 'needs_review',
+        route: 'prefer_device',
+        modelLabel: 'spam',
+        source: 'on_device',
+        latencyMs: 120,
+        attempts: 1,
+        rulesVersion: 1,
+        createdAt: now + 40
+      },
+      {
+        id: 'seed-needs-review',
+        text: 'यह एक सामान्य हिंदी टिप्पणी है',
+        status: 'needs_review',
+        route: 'manual',
+        routeReason: 'Requires manual review',
+        attempts: 0,
+        rulesVersion: 1,
+        createdAt: now + 30
+      },
+      {
+        id: 'seed-approved',
+        text: 'Helpful constructive feedback',
+        status: 'approved',
+        modelLabel: 'ok',
+        humanLabel: 'ok',
+        attempts: 1,
+        rulesVersion: 1,
+        createdAt: now + 20
+      },
+      {
+        id: 'seed-removed',
+        text: 'Rude personal attack sample',
+        status: 'removed',
+        modelLabel: 'insult',
+        humanLabel: 'insult',
+        attempts: 1,
+        rulesVersion: 1,
+        createdAt: now + 10
+      }
+    ]);
+    await page.reload();
+
+    // Filter chips & aria-pressed states
+    const allChip = page.getByRole('button', { name: 'All (4)' });
+    const needsChip = page.getByRole('button', { name: 'Needs Review (2)' });
+    const flaggedChip = page.getByRole('button', { name: 'Flagged (1)' });
+    const approvedChip = page.getByRole('button', { name: 'Approved (1)' });
+    const removedChip = page.getByRole('button', { name: 'Removed (1)' });
+
+    await expect(allChip).toHaveAttribute('aria-pressed', 'true');
+    await flaggedChip.click();
+    await expect(flaggedChip).toHaveAttribute('aria-pressed', 'true');
+    await expect(allChip).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.getByText('Moderation Queue (1)')).toBeVisible();
+
+    await needsChip.click();
+    await expect(page.getByText('Moderation Queue (2)')).toBeVisible();
+    await approvedChip.click();
+    await expect(page.getByText('Moderation Queue (1)')).toBeVisible();
+    await removedChip.click();
+    await expect(page.getByText('Moderation Queue (1)')).toBeVisible();
+
+    await allChip.click();
+    await expect(page.getByText('Moderation Queue (4)')).toBeVisible();
+
+    // Search + filtered-to-zero empty state + Reset Filters
+    const searchInput = page.getByLabel('Search comments');
+    await searchInput.fill('crypto');
+    await expect(page.getByText('Moderation Queue (1)')).toBeVisible();
+    await expect(page.getByText('Filtered from 4 total items')).toBeVisible();
+
+    await searchInput.fill('zzzz-nonexistent-query');
+    await expect(page.getByText('No comments match the current filter or search query.')).toBeVisible();
+    await page.getByRole('button', { name: 'Reset Filters' }).click();
+    await expect(page.getByText('Moderation Queue (4)')).toBeVisible();
+    await expect(searchInput).toHaveValue('');
+
+    // Relabel persistence across reload without finalizing status
+    const flaggedCard = page.locator('.comment-card', { hasText: 'Buy crypto signals fast!!!' });
+    await flaggedCard.getByLabel('Relabel:').selectOption('rule_break');
+    await expect(flaggedCard.getByText('✓ APPROVED')).toHaveCount(0);
+    await expect(flaggedCard.getByText('✕ REMOVED')).toHaveCount(0);
+    await expect
+      .poll(async () => {
+        return page.evaluate(async () => {
+          return await new Promise<string | undefined>((resolve) => {
+            const req = indexedDB.open('mquen_local_db', 1);
+            req.onsuccess = () => {
+              const db = req.result;
+              const tx = db.transaction('comments', 'readonly');
+              const getReq = tx.objectStore('comments').get('seed-flagged');
+              getReq.onsuccess = () => {
+                db.close();
+                resolve(getReq.result?.humanLabel);
+              };
+            };
+          });
+        });
+      })
+      .toBe('rule_break');
+    await page.reload();
+    await expect(
+      page.locator('.comment-card', { hasText: 'Buy crypto signals fast!!!' }).getByLabel('Relabel:')
+    ).toHaveValue('rule_break');
+
+    // Batch Triage Bar hidden when 0 selected
+    await expect(page.locator('.batch-triage-bar')).toHaveCount(0);
+
+    // Check 2 cards -> Clear Selection
+    await page.locator('#select-seed-flagged').check();
+    await page.locator('#select-seed-needs-review').check();
+    const batchBar = page.getByRole('region', { name: 'Batch Triage Actions' });
+    await expect(batchBar).toBeVisible();
+    await expect(batchBar).toContainText('2 comments selected');
+    await batchBar.getByRole('button', { name: 'Clear Selection' }).click();
+    await expect(batchBar).toHaveCount(0);
+
+    // Batch Approve & Batch Remove
+    await page.locator('#select-seed-needs-review').check();
+    await batchBar.getByRole('button', { name: 'Approve Selected' }).click();
+    await expect(page.getByRole('status')).toContainText('Approved 1 selected comment(s).');
+    await expect(page.getByRole('button', { name: 'Approved (2)' })).toBeVisible();
+
+    await page.locator('#select-seed-flagged').check();
+    await batchBar.getByRole('button', { name: 'Remove Selected (in this app only)' }).click();
+    await expect(page.getByRole('status')).toContainText('Removed 1 selected comment(s) in this app only.');
+    await expect(page.getByRole('button', { name: 'Removed (2)' })).toBeVisible();
+
+    // Seed two unreviewed cards for clean Keyboard Triage + Guard testing
+    await seedIndexedDbComments(page, [
+      {
+        id: 'kbd-item-1',
+        text: 'Keyboard triage target one',
+        status: 'needs_review',
+        modelLabel: 'spam',
+        attempts: 1,
+        rulesVersion: 1,
+        createdAt: now + 200
+      },
+      {
+        id: 'kbd-item-2',
+        text: 'Keyboard triage target two',
+        status: 'needs_review',
+        modelLabel: 'insult',
+        attempts: 1,
+        rulesVersion: 1,
+        createdAt: now + 150
+      }
+    ]);
+    await page.reload();
+
+    // Editable element guards: input, checkbox, select
+    await searchInput.focus();
+    await page.keyboard.press('j');
+    await page.keyboard.press('?');
+    await expect(page.locator('[data-focused="true"]')).toHaveCount(0);
+    await expect(page.locator('#shortcuts-title')).toHaveCount(0);
+    await searchInput.fill('');
+
+    await page.locator('#select-kbd-item-1').focus();
+    await page.keyboard.press('j');
+    await page.keyboard.press('?');
+    await expect(page.locator('[data-focused="true"]')).toHaveCount(0);
+    await expect(page.locator('#shortcuts-title')).toHaveCount(0);
+
+    await page.locator('#relabel-kbd-item-1').focus();
+    await page.keyboard.press('j');
+    await page.keyboard.press('?');
+    await expect(page.locator('[data-focused="true"]')).toHaveCount(0);
+    await expect(page.locator('#shortcuts-title')).toHaveCount(0);
+
+    // Blur editable control -> '?' opens shortcuts modal; modal guard blocks 'j'
+    await page.locator('h1').click();
+    await page.keyboard.press('?');
+    await expect(page.locator('#shortcuts-title')).toBeVisible();
+    await page.keyboard.press('j');
+    await expect(page.locator('[data-focused="true"]')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#shortcuts-title')).toHaveCount(0);
+
+    // j / k navigation + e (explain -> error toast without console.error) + a + r
+    await page.keyboard.press('j');
+    await expect(page.locator('.comment-card[data-focused="true"]')).toContainText('Keyboard triage target one');
+    await page.keyboard.press('j');
+    await expect(page.locator('.comment-card[data-focused="true"]')).toContainText('Keyboard triage target two');
+    await page.keyboard.press('k');
+    await expect(page.locator('.comment-card[data-focused="true"]')).toContainText('Keyboard triage target one');
+
+    await page.keyboard.press('e');
+    const firstFocusedCard = page.locator('.comment-card[data-focused="true"]');
+    await expect(firstFocusedCard.locator('.comment-explanation-box')).toContainText('Reason:', {
+      timeout: 15000
+    });
+
+    await page.keyboard.press('a');
+    await expect(page.locator('.comment-card', { hasText: 'Keyboard triage target one' })).toContainText(
+      '✓ APPROVED'
+    );
+
+    // Move focus to target two and remove with 'r'
+    const focusedCard = page.locator('.comment-card[data-focused="true"]');
+    for (let step = 0; step < 6; step++) {
+      await page.keyboard.press('j');
+      const txt = await focusedCard.innerText();
+      if (txt.includes('Keyboard triage target two')) break;
+    }
+    await expect(focusedCard).toContainText('Keyboard triage target two');
+    await page.keyboard.press('r');
+    await expect(page.locator('.comment-card', { hasText: 'Keyboard triage target two' })).toContainText(
+      '✕ REMOVED'
+    );
+
+    trap.assertZeroErrors();
+  });
+
+  // =========================================================================
+  // 8. R2 Rules Accordion, All 4 AccessibleModals, File Upload Edges & Toasts (Tier 1-3)
+  // =========================================================================
+  test('R2: Community Rules accordion caps & Re-run Unreviewed, all 4 AccessibleModals, invalid uploads, and Clear All', async ({
+    page
+  }) => {
+    const trap = attachRuntimeErrorTrap(page);
+    await page.goto('/');
+
+    // Rules accordion starts collapsed with disabled hidden controls
+    const accordionTrigger = page.locator('.rules-accordion-trigger');
+    const accordionPanel = page.locator('#community-rules-panel');
+    await expect(accordionTrigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(accordionPanel).toHaveAttribute('aria-hidden', 'true');
+    await expect(page.locator('#new-rule-input')).toBeDisabled();
+    await expect(page.locator('#community-rules-panel button', { hasText: '+ Add Rule' })).toBeDisabled();
+
+    // Expand accordion -> controls enabled
+    await accordionTrigger.click();
+    await expect(accordionTrigger).toHaveAttribute('aria-expanded', 'true');
+    await expect(accordionPanel).toHaveAttribute('aria-hidden', 'false');
+    await expect(page.locator('#new-rule-input')).toBeEnabled();
+
+    // 160-char cap check & Enter key submission
+    const longRule = 'R'.repeat(180);
+    await page.locator('#new-rule-input').fill(longRule);
+    await expect(page.locator('#new-rule-input')).toHaveValue('R'.repeat(160));
+    await page.keyboard.press('Enter');
+
+    // Offer banner appears on rule update -> Dismiss works
+    const offerBanner = page.locator('.rules-offer-banner');
+    await expect(offerBanner).toBeVisible();
+    await offerBanner.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(offerBanner).toHaveCount(0);
+
+    // Add up to 5 rules -> input & + Add Rule disappear at max 5
+    for (let i = 3; i <= 5; i++) {
+      await page.locator('#new-rule-input').fill(`Custom Rule ${i}`);
+      await page.getByRole('button', { name: '+ Add Rule' }).click();
+    }
+    await expect(page.getByRole('button', { name: /5 active \(max 5\)/ })).toBeVisible();
+    await expect(page.locator('#new-rule-input')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '+ Add Rule' })).toHaveCount(0);
+
+    // Delete 1 rule -> input & + Add Rule return; test Re-run Unreviewed preserves finalized items
+    await seedIndexedDbComments(page, [
+      {
+        id: 'rerun-approved',
+        text: 'Already approved comment',
+        status: 'approved',
+        humanLabel: 'ok',
+        attempts: 1,
+        rulesVersion: 1,
+        createdAt: Date.now() + 20
+      },
+      {
+        id: 'rerun-unreviewed',
+        text: 'Unreviewed comment',
+        status: 'failed',
+        errorCode: 'device_unavailable',
+        attempts: 1,
+        rulesVersion: 1,
+        createdAt: Date.now() + 10
+      }
+    ]);
+    await page.reload();
+    await page.getByRole('button', { name: 'Pause Queue' }).click();
+    await page.locator('.rules-accordion-trigger').click();
+    await page.locator('.tactile-btn--rule-remove').first().click();
+
+    await expect(page.locator('#new-rule-input')).toBeVisible();
+    await expect(page.getByRole('button', { name: '+ Add Rule' })).toBeVisible();
+    await expect(page.locator('.rules-offer-banner')).toBeVisible();
+    await page.getByRole('button', { name: 'Re-run Unreviewed' }).click();
+    await expect(page.locator('.rules-offer-banner')).toHaveCount(0);
+
+    // Approved item stayed approved; unreviewed item became queued
+    await expect(page.locator('.comment-card', { hasText: 'Already approved comment' })).toContainText(
+      '✓ APPROVED'
+    );
+    await expect(page.locator('.comment-card', { hasText: 'Unreviewed comment' })).toContainText('Queued');
+
+    // Add/Import modal blank-textarea guard + invalid & valid .txt/.csv uploads
+    await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
+    const addDialog = page.getByRole('dialog');
+    await expect(addDialog.getByRole('button', { name: 'Add to Queue' })).toBeDisabled();
+    await addDialog.locator('#paste-comments-textarea').fill('   ');
+    await expect(addDialog.getByRole('button', { name: 'Add to Queue' })).toBeDisabled();
+    await addDialog.locator('#paste-comments-textarea').fill('');
+
+    const fileInput = page.locator('#import-comments-file');
+
+    await fileInput.setInputFiles({
+      name: 'empty.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('   \n  ', 'utf8')
+    });
+    await expect(page.getByRole('status')).toContainText(/(No valid comments found in file\.|Accepted 0 comment\(s\)\.)/);
+
+    await fileInput.setInputFiles({
+      name: 'header-only.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from('id,text,expected,split\n', 'utf8')
+    });
+    await expect(page.getByRole('status')).toContainText(/(No valid comments found in file\.|Accepted 0 comment\(s\)\.)/);
+
+    await fileInput.setInputFiles({
+      name: 'missing-text-col.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from('id,other\n1,hello', 'utf8')
+    });
+    await expect(page.getByRole('status')).toContainText(/(No valid comments found in file\.|Accepted 0 comment\(s\)\.)/);
+
+    // Valid .txt upload closes dialog and adds 2 items
+    await fileInput.setInputFiles({
+      name: 'comments.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('Plain text line one\n\nPlain text line two\n', 'utf8')
+    });
+    await expect(addDialog).toBeHidden();
+    await expect(page.getByText('Moderation Queue (4)')).toBeVisible();
+
+    // Valid .csv upload with quoted comma closes dialog and adds 1 item
+    await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
+    await page.locator('#import-comments-file').setInputFiles({
+      name: 'comments.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from('id,text,expected,split\nc1,"Hello, quoted world",ok,test\n', 'utf8')
+    });
+    await expect(addDialog).toBeHidden();
+    await expect(page.getByText('Moderation Queue (5)')).toBeVisible();
+    await expect(page.locator('.comment-body-text', { hasText: 'Hello, quoted world' })).toBeVisible();
+    await page.getByRole('status').getByRole('button', { name: 'Dismiss notification' }).click();
+
+    // Test AccessibleModal focus trap, Escape, backdrop & restoration across ALL 4 modals
+    await assertModalLifecycle(
+      page,
+      page.getByRole('button', { name: '+ Add / Import Comments' }),
+      'add-comments-title',
+      'escape'
+    );
+    await assertModalLifecycle(
+      page,
+      page.getByRole('button', { name: /Cloud Consent:/ }),
+      'consent-title',
+      'backdrop'
+    );
+    await assertModalLifecycle(
+      page,
+      page.getByRole('button', { name: 'Keyboard shortcuts' }),
+      'shortcuts-title',
+      'escape'
+    );
+    await assertModalLifecycle(
+      page,
+      page.getByRole('button', { name: 'Clear All' }),
+      'clear-confirm-title',
+      'escape'
+    );
+
+    // Clear All cancel vs confirm
+    await page.getByRole('button', { name: 'Clear All' }).click();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+    await expect(page.getByText('Moderation Queue (5)')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Clear All' }).click();
+    await page.getByRole('button', { name: 'Confirm Clear All' }).click();
+    await expect(page.getByText('Moderation Queue (0)')).toBeVisible();
+    await expect(page.getByRole('status')).toContainText('Cleared all comments from local IndexedDB.');
+
+    trap.assertZeroErrors();
+  });
+
+  // =========================================================================
+  // 9. R2 /eval Navigation, Progressbar, Metrics & Clipboard Branches (Tier 1 + Tier 4)
+  // =========================================================================
+  test('R2: /eval paired labels, benchmark progressbar, summary metrics, and clipboard success/denied toasts', async ({
+    page,
+    context
+  }) => {
+    test.slow();
+    const trap = attachRuntimeErrorTrap(page);
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await page.goto('/');
+
+    await page.getByRole('button', { name: 'Eval Benchmark (/eval)' }).click();
+    await expect(page.locator('#eval-page-title')).toHaveText('In-Browser Evaluation Benchmark (/eval)');
+
+    // Zero literal $ LaTeX markers
+    const bodyText = await page.locator('main').innerText();
+    expect(bodyText).not.toContain('$');
+
+    // Paired label controls
+    const splitSelect = page.getByLabel('Dataset Split:');
+    const modeSelect = page.getByLabel('Inference Mode:');
+    await expect(splitSelect).toBeVisible();
+    await expect(modeSelect).toBeVisible();
+
+    await splitSelect.selectOption('tune');
+    await modeSelect.selectOption('only_on_device');
+
+    await page.getByRole('button', { name: 'Run Benchmark' }).click();
+
+    const evalProgress = page.getByRole('progressbar', { name: 'Evaluation benchmark progress' });
+    await expect(evalProgress).toBeVisible();
+    await expect(evalProgress).toHaveAttribute('aria-valuemin', '0');
+    await expect(evalProgress).toHaveAttribute('aria-valuemax', '100');
+
+    await expect(page.getByRole('status')).toContainText('Benchmark finished for 30 comments.', {
+      timeout: 75000
+    });
+    const summaryGrid = page.locator('.eval-summary-grid');
+    await expect(summaryGrid.getByText('Accuracy (95% Wilson)')).toBeVisible();
+    await expect(summaryGrid.getByText('Median Latency')).toBeVisible();
+    await expect(summaryGrid.getByText('Local Share')).toBeVisible();
+    await expect(summaryGrid.getByText('Harmless Wrongly Flagged')).toBeVisible();
+    await expect(page.locator('.eval-preview-pre')).toContainText('# MQuen Local');
+
+    // Clipboard success branch
+    await page.getByRole('button', { name: 'Copy Markdown to Clipboard' }).click();
+    await expect(page.getByRole('status')).toContainText('RESULTS.md copied to clipboard.');
+    const clipboardText = await page.evaluate(() => navigator.clipboard.readText());
+    expect(clipboardText).toContain('# MQuen Local');
+
+    // Clipboard denied branch
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: () => Promise.reject(new Error('Clipboard write blocked'))
+        }
+      });
+    });
+    await page.getByRole('button', { name: 'Copy Markdown to Clipboard' }).click();
+    await expect(page.getByRole('alert').filter({ hasText: 'Copy failed:' })).toBeVisible();
+
+    // Scoped Back to Queue (strict-mode safe with 2 Back buttons on /eval)
+    await page.locator('main').getByRole('button', { name: '← Back to Queue' }).click();
+    await expect(page.locator('h1')).toHaveText('MQuen Local');
+
+    trap.assertZeroErrors();
+  });
+
+  // =========================================================================
+  // 10. R2 /antislop Landmarks, Skip Link, Tap Targets >=44px & Responsive Reflow (Tier 1 + Tier 2)
+  // =========================================================================
+  test('R2: /antislop landmarks, skip-link, paired labels, >=44px tap targets, and zero horizontal overflow at 1440x900 and 375x812', async ({
+    page
+  }) => {
+    const trap = attachRuntimeErrorTrap(page);
+
+    for (const viewport of [
+      { width: 1440, height: 900 },
+      { width: 375, height: 812 }
+    ]) {
+      await page.setViewportSize(viewport);
+      await page.goto('/');
+
+      // Landmarks, lang, single h1, progressbar
+      await expect(page.locator('html')).toHaveAttribute('lang', 'en');
+      await expect(page.locator('header')).toHaveCount(1);
+      await expect(page.locator('main#main-content')).toHaveCount(1);
+      await expect(page.locator('h1')).toHaveCount(1);
+
+      const queueProgress = page.getByRole('progressbar', { name: 'Moderation queue progress' });
+      await expect(queueProgress).toHaveAttribute('aria-valuemin', '0');
+      await expect(queueProgress).toHaveAttribute('aria-valuemax', '100');
+
+      // Skip-link keyboard activation moves focus to #main-content and reveals skip link in viewport
+      await page.keyboard.press('Tab');
+      const skipLink = page.locator('a.skip-link');
+      await expect(skipLink).toBeFocused();
+      const skipBox = await skipLink.boundingBox();
+      expect(skipBox).not.toBeNull();
+      expect(skipBox!.y).toBeGreaterThanOrEqual(0);
+      await page.keyboard.press('Enter');
+      await expect(page.locator('#main-content')).toBeFocused();
+
+      // Zero horizontal overflow on Queue view
+      const queueOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth
+      );
+      expect(queueOverflow, `Horizontal overflow on / at ${viewport.width}x${viewport.height}`).toBe(false);
+
+      // Seed 1 card so card checkboxes, relabel, and action buttons are measured
+      await seedIndexedDbComments(page, [
+        {
+          id: 'layout-card-1',
+          text: 'SuperLongUnbrokenTokenWithoutSpacesToTestWordWrappingBehavior1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+          status: 'needs_review',
+          attempts: 0,
+          rulesVersion: 1,
+          createdAt: Date.now()
+        }
+      ]);
+      await page.reload();
+
+      const overflowWithCard = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth
+      );
+      expect(overflowWithCard, `Overflow with long token at ${viewport.width}x${viewport.height}`).toBe(false);
+
+      // Tap targets >= 44px height on tactile buttons, filter chips, selects, search input, and card checkbox label
+      const heights = await page.evaluate(() => {
+        const selectors = [
+          '.tactile-btn',
+          '.filter-chip',
+          '.card-select-label',
+          'select',
+          '#queue-search'
+        ];
+        const bad: Array<{ selector: string; text: string; height: number }> = [];
+        for (const sel of selectors) {
+          for (const el of document.querySelectorAll(sel)) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0) continue;
+            if (rect.height < 44) {
+              bad.push({
+                selector: sel,
+                text: (el.textContent || '').trim().slice(0, 30),
+                height: rect.height
+              });
+            }
+          }
+        }
+        return bad;
+      });
+      expect(heights, `Tap target(s) < 44px at ${viewport.width}x${viewport.height}`).toEqual([]);
+
+      // Check #import-comments-file height >= 44px inside Add modal (wait for 180ms panel entrance animation)
+      await page.getByRole('button', { name: '+ Add / Import Comments' }).click();
+      await expect
+        .poll(async () => (await page.locator('#import-comments-file').boundingBox())?.height ?? 0)
+        .toBeGreaterThanOrEqual(44);
+      await page.keyboard.press('Escape');
+
+      // Navigate to /eval and verify single h1, zero overflow, and >= 44px interactive controls
+      await page.getByRole('button', { name: 'Eval Benchmark (/eval)' }).click();
+      await expect(page.locator('h1')).toHaveCount(1);
+      const evalOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth
+      );
+      expect(evalOverflow, `Horizontal overflow on /eval at ${viewport.width}x${viewport.height}`).toBe(false);
+      const evalHeights = await page.evaluate(() => {
+        const bad: Array<{ selector: string; text: string; height: number }> = [];
+        for (const sel of ['.tactile-btn', 'select']) {
+          for (const el of document.querySelectorAll(sel)) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0) continue;
+            if (rect.height < 44) {
+              bad.push({
+                selector: sel,
+                text: (el.textContent || '').trim().slice(0, 30),
+                height: rect.height
+              });
+            }
+          }
+        }
+        return bad;
+      });
+      expect(evalHeights, `/eval tap target(s) < 44px at ${viewport.width}x${viewport.height}`).toEqual([]);
+    }
+
+    trap.assertZeroErrors();
   });
 });

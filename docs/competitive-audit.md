@@ -291,10 +291,27 @@ These recommendations translate our competitive findings and `/antislop` (`antis
 
 ---
 
-## 5. Milestone 2 Applied Changes & Verification Status (For M3 Completion)
+## 5. Milestone 2 Applied Changes & Milestone 3 Verification Status
 
-> **Status (`2026-11-30`, Milestone 1 Complete):** Competitive audit and 12 visual screenshots are finalized. Milestone 2 implementation (`TactileButton`, `src/index.css` design tokens + reduced motion, `/antislop` contrast & semantic fixes, queue filters/search/keyboard triage/batch bar) and Milestone 3 live browser verification will be recorded below once M2/M3 complete.
-> - *P0 `/antislop` Contrast, Semantics & Copy Fixes:* Pending M2
-> - *P1 `TactileButton` (Ink-Ripple + Spring-Press) & Purposeful Motion:* Pending M2
-> - *P2 Queue Filters, Search, Keyboard Triage & Human Batch Actions:* Pending M2
-> - *Live Browser & E2E Verification (`TEST_READY.md` + `AGENTS.md` Audit):* Pending M3
+> **Status (`2026-11-30`, Milestone 2 Complete; Milestone 3 Remediation & Final Verification In Progress):** All Section 4 P0, P1, and P2 upgrades have been implemented across `src/components/`, `src/index.css`, `src/App.tsx`, and `src/EvalPage.tsx`, followed by privacy/SDK hardening in `cc16159`, `d6cdf21`, and M3 pre-sign-off fixes.
+
+### Applied Changes (M2 + Follow-Up Fixes)
+
+- **P0 — `/antislop` Contrast, Semantic HTML, A11y & Copy Fixes:**
+  - **WCAG AA Contrast & Design Tokens (`src/index.css:1-58`)**: Replaced all 12 failing contrast pairs and low-contrast borders with verified opaque dark-slate tokens (text pairs `>= 5.29:1`, e.g., `--btn-success-bg: #047857`, `--btn-danger-bg: #b91c1c`, `--btn-primary-bg: #1d4ed8`, `--btn-info-bg: #0369a1`, `--btn-warning-bg: #f59e0b` with `#0f172a` text, `--text-accent-soft: #7dd3fc`, `--text-muted: #94a3b8`, and opaque finalized card surface `--bg-surface-finalized: #172030` with `#e2e8f0`; non-text borders/focus rings `>= 3.07:1` via `--border-control: #64748b`, `--border-control-strong: #94a3b8`, `--focus-ring: #38bdf8`).
+  - **Semantic Controls, Landmarks & Labels (`src/App.tsx`, `src/EvalPage.tsx`)**: Converted `Cloud Consent` to a native `<TactileButton>` and `Community Rules` accordion to `<button type="button" aria-expanded aria-controls="community-rules-panel">`; added `.skip-link`, `<header>`, `<main id="main-content">`, `role="progressbar"` (`aria-valuenow/min/max`), and paired `<label htmlFor>` on all inputs/selects/checkboxes; fixed `EvalPage.tsx` `h1 -> h3` heading jump (`h2`).
+  - **Accessible Modals & Non-Blocking Toasts (`src/components/AccessibleModal.tsx`, `src/components/ToastBanner.tsx`)**: Replaced all 5 `window.alert` calls with `ToastBanner` (`role="status"`/`alert`, `aria-live`) and `window.confirm` with an in-app `Clear All` modal; deployed `AccessibleModal` (`role="dialog"`, `aria-modal="true"`, `aria-labelledby`, `Escape`/backdrop close, `Tab`/`Shift+Tab` focus trap, trigger focus restoration) across 4 dialogs (`Add or Import Comments`, `Cloud AI Consent & Terms`, `Clear All`, `Keyboard Shortcuts`).
+  - **Copy & Inline SVG Icons (`src/components/Icons.tsx`, `src/App.tsx`, `src/EvalPage.tsx`)**: Replaced decorative emojis with 19 inline SVGs (`aria-hidden="true"`), removed the em dash in `Community Rules` (`: `), and replaced literal LaTeX in `EvalPage.tsx` KPI cards (`>= 24/30`, `<= 10.0 s`).
+
+- **P1 — `TactileButton` (Ink-Ripple + Spring-Press) & Purposeful Motion:**
+  - **Tactile Feedback (`src/components/TactileButton.tsx`, `src/index.css`)**: Implemented Material/Flutter-inspired `TactileButton` with 8 contrast-verified variants, pointer-coordinate radial ink-ripple (`<span className="tactile-ripple" data-ripple="true">`, `Math.max(Math.hypot(width, height), 48)` radius, `420ms` fade + timeout cleanup), centered `Enter`/`Space` keyboard ripples (`data-pressed="true"`), and `scale(0.97)` + `180ms cubic-bezier(0.34, 1.56, 0.64, 1)` spring-back.
+  - **Purposeful Motion & Responsive Layout (`src/index.css`)**: Added smooth `Community Rules` grid-row accordion transitions, `ToastBanner` / `AccessibleModal` entrance transitions (using `opacity` + `translateY(6px -> 0)` in `@keyframes modal-panel-in` so `>= 44px` controls never shrink mid-animation), decision highlight flashes, `@media (prefers-reduced-motion: reduce)` (`0` ripples, `0s` animations/transitions), and `<= 1023px` / `<= 640px` / `<= 480px` mobile reflow with zero horizontal overflow and `>= 44px` touch targets (including `.control-file` on `#import-comments-file`).
+
+- **P2 & Privacy/Queue Hardening — Moderation Workflow & Guardrails:**
+  - **Queue Filters, Search & Keyboard Triage (`src/App.tsx`)**: Added 5 status/label filter chips (`All`, `Needs Review`, `Flagged`, `Approved`, `Removed`), plain-text search (`#queue-search`), zero-filtered empty state with `Reset Filters`, guarded keyboard triage (`j`/`k`/`a`/`r`/`e`/`?` ignored inside inputs/selects/modals), human-only contextual `Batch Triage Actions` bar (`Approve Selected`, `Remove Selected (in this app only)`, `Clear Selection`), inline `.gate-guidance-strip`, and `try/catch` safety on `mquen_rules` `localStorage` parsing.
+  - **Hybrid Consent & Queue Recovery Fixes (`cc16159`, `d6cdf21`, M3 fixes)**: Restricted `hasLocalLanguageModelSupport()` (`src/ai/moderation.ts`) strictly to `'LanguageModel' in window`; threaded `hasConsented` into `EvalPage.tsx` (`needsCloudConsent` gate for `PREFER_ON_DEVICE` / `ONLY_IN_CLOUD`); removed redundant `setComments(loaded)` in `src/App.tsx` so IndexedDB reload recovery (`stuck-running` -> `needs_review` / `waiting_network`) is never overwritten; and updated `src/ai/appCheck.ts` so local `DEV` without `VITE_FIREBASE_APPCHECK_DEBUG_TOKEN` uses an offline-safe `CustomProvider` instead of firing unregistered `:exchangeDebugToken` HTTP 403 requests while preserving `ReCaptchaEnterpriseProvider` in production builds.
+
+### Milestone 3 Verification Status (Update After Final Run)
+- *Static & Build (`npm run typecheck`, `npm test`, `npm run build`, `dist/assets/*` secret scan):* Pending final M3 verification
+- *End-to-End & Live Browser (`npm run test:e2e`, `0` console/page errors, `375x812` & `1440x900`, `prefers-reduced-motion`):* Pending final M3 verification
+- *`AGENTS.md` Guardrails (`src/core` purity, plain-text rendering, human-only decisions, `firebase/ai`-only, zero secrets/debug tokens in git/`dist`):* Pending final M3 verification
