@@ -10,7 +10,7 @@ import { Comment, Label, VALID_LABELS, Status } from './core/types';
 import { ModerationQueue } from './core/queue';
 import { createSyntheticComments } from './core/syntheticSamples';
 import { getAllComments, saveComment, saveComments, clearAllComments } from './store/db';
-import { exportCommentsToCsv, parseCommentsCsv } from './core/csv';
+import { exportCommentsToCsv, parseCommentsCsv, validateImportPayload } from './core/csv';
 import { APP_ERRORS, mapErrorToAppError, AppErrorCode } from './core/errors';
 import { EvalPage } from './EvalPage';
 import { TactileButton } from './components/TactileButton';
@@ -284,17 +284,18 @@ export function App() {
     queueRef.current?.addComments(samples);
   };
 
-  // Add custom comments from pasted text
+  // Add custom comments from pasted text (enforces Section 1.6 limits)
   const handleAddPastedComments = async () => {
-    const lines = pastedText
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
+    const lines = pastedText.split('\n');
+    const validated = validateImportPayload(lines);
 
-    if (lines.length === 0) return;
+    if (validated.validTexts.length === 0) {
+      showToast('warning', 'No valid comments entered.');
+      return;
+    }
 
     const now = Date.now();
-    const newComments: Comment[] = lines.map((line, idx) => ({
+    const newComments: Comment[] = validated.validTexts.map((line, idx) => ({
       id: `user-${now}-${idx}`,
       text: line,
       status: 'queued',
@@ -307,35 +308,39 @@ export function App() {
     queueRef.current?.addComments(newComments);
     setPastedText('');
     setShowAddModal(false);
-    showToast('success', `Added ${newComments.length} comment(s) to queue.`);
+    showToast('success', validated.message);
   };
 
-  // File Import (.txt or .csv)
+  // File Import (.txt or .csv) (enforces Section 1.6 limits: 1MB, 500 comments, 5000 chars)
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const text = await file.text();
-    const now = Date.now();
-    let importedTexts: string[] = [];
-
-    if (file.name.endsWith('.csv')) {
-      const parsed = parseCommentsCsv(text);
-      importedTexts = parsed.items.map((item) => item.text);
-    } else {
-      importedTexts = text
-        .split('\n')
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0);
-    }
-
-    if (importedTexts.length === 0) {
-      showToast('warning', 'No valid comments found in file.');
+    if (file.size > 1024 * 1024) {
+      showToast('error', `File size exceeds 1 MB limit (${(file.size / (1024 * 1024)).toFixed(2)} MB). Import rejected.`);
       e.target.value = '';
       return;
     }
 
-    const newComments: Comment[] = importedTexts.map((itemText, idx) => ({
+    const text = await file.text();
+    let rawTexts: string[] = [];
+
+    if (file.name.endsWith('.csv')) {
+      const parsed = parseCommentsCsv(text);
+      rawTexts = parsed.items.map((item) => item.text);
+    } else {
+      rawTexts = text.split('\n');
+    }
+
+    const validated = validateImportPayload(rawTexts, file.size);
+    if (validated.validTexts.length === 0) {
+      showToast('warning', validated.message || 'No valid comments found in file.');
+      e.target.value = '';
+      return;
+    }
+
+    const now = Date.now();
+    const newComments: Comment[] = validated.validTexts.map((itemText, idx) => ({
       id: `import-${now}-${idx}`,
       text: itemText,
       status: 'queued',
@@ -348,7 +353,7 @@ export function App() {
     queueRef.current?.addComments(newComments);
     setShowAddModal(false);
     e.target.value = '';
-    showToast('success', `Imported ${newComments.length} comment(s) from ${file.name}.`);
+    showToast('success', `${file.name}: ${validated.message}`);
   };
 
   // Export CSV Safe against Formula Injection

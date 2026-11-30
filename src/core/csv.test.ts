@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizeCsvCell, exportCommentsToCsv, parseCommentsCsv } from './csv';
+import { sanitizeCsvCell, exportCommentsToCsv, parseCommentsCsv, validateImportPayload } from './csv';
 import { Comment } from './types';
 
 describe('CSV Formula Injection Defense & Parser', () => {
@@ -59,6 +59,34 @@ describe('CSV Formula Injection Defense & Parser', () => {
       const { items } = parseCommentsCsv(raw);
 
       expect(items[0].text.length).toBe(5000);
+    });
+  });
+
+  describe('validateImportPayload (1.6)', () => {
+    it('rejects files larger than 1 MB', () => {
+      const res = validateImportPayload(['sample text'], 1024 * 1024 + 1);
+      expect(res.fileTooLarge).toBe(true);
+      expect(res.acceptedCount).toBe(0);
+      expect(res.message).toContain('exceeds 1 MB limit');
+    });
+
+    it('caps import at 500 comments and reports rejected count', () => {
+      const lines = Array.from({ length: 800 }, (_, i) => `Comment #${i + 1}`);
+      const res = validateImportPayload(lines, 5000);
+      expect(res.acceptedCount).toBe(500);
+      expect(res.rejectedCount).toBe(300);
+      expect(res.validTexts.length).toBe(500);
+      expect(res.message).toContain('300 comment(s) rejected');
+    });
+
+    it('truncates comments exceeding 5000 characters and reports count', () => {
+      const longComment = 'a'.repeat(6000);
+      const res = validateImportPayload([longComment, 'normal comment']);
+      expect(res.acceptedCount).toBe(2);
+      expect(res.truncatedCount).toBe(1);
+      expect(res.validTexts[0].length).toBe(5000);
+      expect(res.validTexts[1]).toBe('normal comment');
+      expect(res.message).toContain('1 comment(s) truncated');
     });
   });
 });

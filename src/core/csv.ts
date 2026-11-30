@@ -155,3 +155,76 @@ export function parseCommentsCsv(csvText: string): { items: EvalItem[]; errors: 
 
   return { items, errors };
 }
+
+export interface ImportValidationResult {
+  validTexts: string[];
+  totalFound: number;
+  acceptedCount: number;
+  rejectedCount: number;
+  truncatedCount: number;
+  fileTooLarge: boolean;
+  message: string;
+}
+
+/**
+ * Section 1.6: Shared validator for paste, .txt and .csv:
+ * - File up to 1 MB (1,048,576 bytes)
+ * - Maximum 500 comments per import
+ * - Maximum 5,000 characters per comment
+ * Informs the user of rejected comments or truncation.
+ */
+export function validateImportPayload(
+  rawLinesOrTexts: string[],
+  fileSizeBytes?: number
+): ImportValidationResult {
+  const MAX_FILE_SIZE = 1024 * 1024; // 1 MB
+  const MAX_COMMENTS = 500;
+  const MAX_CHARS_PER_COMMENT = 5000;
+
+  if (fileSizeBytes !== undefined && fileSizeBytes > MAX_FILE_SIZE) {
+    return {
+      validTexts: [],
+      totalFound: rawLinesOrTexts.length,
+      acceptedCount: 0,
+      rejectedCount: rawLinesOrTexts.length,
+      truncatedCount: 0,
+      fileTooLarge: true,
+      message: `File size exceeds 1 MB limit (${(fileSizeBytes / (1024 * 1024)).toFixed(2)} MB). Import rejected.`
+    };
+  }
+
+  const cleaned = rawLinesOrTexts.map((t) => t.trim()).filter((t) => t.length > 0);
+  const totalFound = cleaned.length;
+
+  let truncatedCount = 0;
+  // Cap at 500 comments
+  const candidateSlice = cleaned.slice(0, MAX_COMMENTS);
+  const rejectedCount = Math.max(0, totalFound - MAX_COMMENTS);
+
+  const validTexts = candidateSlice.map((text) => {
+    if (text.length > MAX_CHARS_PER_COMMENT) {
+      truncatedCount++;
+      return text.slice(0, MAX_CHARS_PER_COMMENT);
+    }
+    return text;
+  });
+
+  const notes: string[] = [];
+  notes.push(`Accepted ${validTexts.length} comment(s).`);
+  if (rejectedCount > 0) {
+    notes.push(`${rejectedCount} comment(s) rejected (exceeded 500 comment limit).`);
+  }
+  if (truncatedCount > 0) {
+    notes.push(`${truncatedCount} comment(s) truncated to 5,000 characters.`);
+  }
+
+  return {
+    validTexts,
+    totalFound,
+    acceptedCount: validTexts.length,
+    rejectedCount,
+    truncatedCount,
+    fileTooLarge: false,
+    message: notes.join(' ')
+  };
+}
