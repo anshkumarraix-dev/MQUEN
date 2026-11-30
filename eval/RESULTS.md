@@ -39,10 +39,10 @@ To generate the verified benchmark report on your PC:
   - `rule_break`: 5 comments (Telegram/Discord links, off-topic violations per `eval/rules.txt`)
   - `unsure`: 5 comments (borderline or ambiguous text)
 - **Active Community Rules** (`eval/rules.txt`):
-  1. No advertising cryptocurrency, forex, or get-rich-quick schemes.
-  2. No unsolicited Telegram, Discord, or WhatsApp invite links.
-  3. No impersonating community moderators or administrators.
-  4. No repetitive multi-post automated spam.
+  1. No promotional advertising, referral codes, or affiliate links.
+  2. No sharing personally identifiable phone numbers, addresses, or private credentials.
+  3. No links to unauthorized external telegram or signal trading channels.
+  4. No excessive commercial solicitation or repeated duplicate spam.
 
 ---
 
