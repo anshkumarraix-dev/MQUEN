@@ -3,43 +3,37 @@ import { validateFirebaseConfig } from './ai/config';
 import {
   classifyComment,
   explainComment,
-  initializeOnDeviceModel
+  initializeOnDeviceModel,
+  hasLocalLanguageModelSupport
 } from './ai/moderation';
-import { Comment, Label, VALID_LABELS } from './core/types';
+import { Comment, Label, VALID_LABELS, Status } from './core/types';
 import { ModerationQueue } from './core/queue';
 import { createSyntheticComments } from './core/syntheticSamples';
 import { getAllComments, saveComment, saveComments, clearAllComments } from './store/db';
+import { exportCommentsToCsv, parseCommentsCsv } from './core/csv';
+import { APP_ERRORS, mapErrorToAppError, AppErrorCode } from './core/errors';
 import { EvalPage } from './EvalPage';
 
-export const App: React.FC = () => {
-  const [currentView, setCurrentView] = useState<'queue' | 'eval'>(() => {
-    return window.location.pathname === '/eval' ? 'eval' : 'queue';
+export function App() {
+  const [currentView, setCurrentView] = useState<'queue' | 'eval'>('queue');
+  const [configStatus, setConfigStatus] = useState<{ valid: boolean; missingKeys: string[] }>({
+    valid: true,
+    missingKeys: []
   });
-
-  const [configStatus, setConfigStatus] = useState<{
-    valid: boolean;
-    missingKeys: string[];
-  }>({ valid: true, missingKeys: [] });
 
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
-  const [hasConsented, setHasConsented] = useState<boolean>(false);
+  const [hasConsented, setHasConsented] = useState<boolean>(() => {
+    return localStorage.getItem('mquen_cloud_consent') === 'true';
+  });
   const [showConsentModal, setShowConsentModal] = useState<boolean>(false);
 
-  // Moderator Rules
+  // Moderator Community Rules State
   const [rules, setRules] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem('mquen_rules');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
+    const saved = localStorage.getItem('mquen_rules');
+    return saved ? JSON.parse(saved) : ['No cryptocurrency, forex or get-rich-quick promotions'];
   });
   const [rulesVersion, setRulesVersion] = useState<number>(() => {
-    try {
-      return Number(localStorage.getItem('mquen_rules_version')) || 1;
-    } catch {
-      return 1;
-    }
+    return Number(localStorage.getItem('mquen_rules_version') || '1');
   });
   const [newRuleInput, setNewRuleInput] = useState<string>('');
   const [showRulesOffer, setShowRulesOffer] = useState<boolean>(false);
@@ -53,11 +47,19 @@ export const App: React.FC = () => {
   const [isPaused, setIsPaused] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Add/Paste & Import Modal State
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [pastedText, setPastedText] = useState('');
+
   // Per-card explanation loading state
   const [explainingIds, setExplainingIds] = useState<Record<string, boolean>>({});
   const [checkingCloudIds, setCheckingCloudIds] = useState<Record<string, boolean>>({});
 
   const queueRef = useRef<ModerationQueue | null>(null);
+  const rulesRef = useRef<string[]>(rules);
+  rulesRef.current = rules;
+
+  const hasLocalSupport = hasLocalLanguageModelSupport();
 
   // Initialize Queue and load from IndexedDB
   useEffect(() => {
@@ -80,21 +82,21 @@ export const App: React.FC = () => {
     window.addEventListener('offline', handleOffline);
 
     const queue = new ModerationQueue({
-      classifier: async (comment, route) => {
+      classifier: async (comment, route, consented, activeRules) => {
         try {
-          const res = await classifyComment(comment.text, route, rules);
+          const res = await classifyComment(comment.text, route, activeRules, consented);
           return {
             modelLabel: res.label,
             source: res.source,
             latencyMs: res.latencyMs
           };
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const mapped = mapErrorToAppError(err);
           return {
             modelLabel: 'invalid',
-            source: 'on_device',
+            source: route === 'only_cloud' ? 'in_cloud' : 'on_device',
             latencyMs: 0,
-            errorCode: msg
+            errorCode: mapped.code
           };
         }
       },
@@ -169,19 +171,87 @@ export const App: React.FC = () => {
     queueRef.current?.addComments(samples);
   };
 
-  // Add a custom single comment (for testing Hindi, rules, etc.)
-  const handleAddCustomComment = async (text: string) => {
+  // Add custom comments from pasted text
+  const handleAddPastedComments = async () => {
+    const lines = pastedText
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+
+    if (lines.length === 0) return;
+
     const now = Date.now();
-    const comment: Comment = {
-      id: `custom-${now}`,
-      text,
+    const newComments: Comment[] = lines.map((line, idx) => ({
+      id: `user-${now}-${idx}`,
+      text: line,
       status: 'queued',
       attempts: 0,
       rulesVersion,
-      createdAt: now
-    };
-    await saveComment(comment);
-    queueRef.current?.addComments([comment]);
+      createdAt: now + idx
+    }));
+
+    await saveComments(newComments);
+    queueRef.current?.addComments(newComments);
+    setPastedText('');
+    setShowAddModal(false);
+  };
+
+  // File Import (.txt or .csv)
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const text = await file.text();
+    const now = Date.now();
+    let importedTexts: string[] = [];
+
+    if (file.name.endsWith('.csv')) {
+      const parsed = parseCommentsCsv(text);
+      importedTexts = parsed.items.map((item) => item.text);
+    } else {
+      importedTexts = text
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0);
+    }
+
+    if (importedTexts.length === 0) {
+      alert('No valid comments found in file.');
+      return;
+    }
+
+    const newComments: Comment[] = importedTexts.map((itemText, idx) => ({
+      id: `import-${now}-${idx}`,
+      text: itemText,
+      status: 'queued',
+      attempts: 0,
+      rulesVersion,
+      createdAt: now + idx
+    }));
+
+    await saveComments(newComments);
+    queueRef.current?.addComments(newComments);
+    setShowAddModal(false);
+    e.target.value = '';
+  };
+
+  // Export CSV Safe against Formula Injection
+  const handleExportCsv = () => {
+    if (comments.length === 0) {
+      alert('Queue is empty. Nothing to export.');
+      return;
+    }
+
+    const csvContent = exportCommentsToCsv(comments);
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', 'mquen_moderation_export.csv');
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleTogglePause = () => {
@@ -230,6 +300,7 @@ export const App: React.FC = () => {
     setNewRuleInput('');
     localStorage.setItem('mquen_rules', JSON.stringify(updated));
     localStorage.setItem('mquen_rules_version', String(newVersion));
+    queueRef.current?.updateContext({ rules: updated, rulesVersion: newVersion });
     setShowRulesOffer(true);
   };
 
@@ -240,6 +311,7 @@ export const App: React.FC = () => {
     setRulesVersion(newVersion);
     localStorage.setItem('mquen_rules', JSON.stringify(updated));
     localStorage.setItem('mquen_rules_version', String(newVersion));
+    queueRef.current?.updateContext({ rules: updated, rulesVersion: newVersion });
     setShowRulesOffer(true);
   };
 
@@ -252,12 +324,19 @@ export const App: React.FC = () => {
   const handleExplain = async (comment: Comment) => {
     setExplainingIds((prev) => ({ ...prev, [comment.id]: true }));
     try {
-      const res = await explainComment(comment.text, comment.modelLabel || 'ok', rules, comment.route || 'prefer_device');
+      const res = await explainComment(
+        comment.text,
+        comment.modelLabel || 'ok',
+        rulesRef.current,
+        comment.route || 'prefer_device',
+        hasConsented
+      );
       const updated: Comment = {
         ...comment,
         explanation: `${res.sentence} (${res.source === 'on_device' ? 'Local' : 'Cloud'}, ${res.latencyMs}ms)`
       };
       await saveComment(updated);
+      queueRef.current?.updateComment(updated);
       setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -276,7 +355,7 @@ export const App: React.FC = () => {
 
     setCheckingCloudIds((prev) => ({ ...prev, [comment.id]: true }));
     try {
-      const res = await classifyComment(comment.text, 'only_cloud', rules);
+      const res = await classifyComment(comment.text, 'only_cloud', rulesRef.current, hasConsented);
       const updated: Comment = {
         ...comment,
         modelLabel: res.label,
@@ -285,6 +364,7 @@ export const App: React.FC = () => {
         routeReason: 'Re-checked in cloud on demand'
       };
       await saveComment(updated);
+      queueRef.current?.updateComment(updated);
       setComments((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -299,104 +379,97 @@ export const App: React.FC = () => {
     const total = comments.length;
     const queued = comments.filter((c) => c.status === 'queued').length;
     const running = comments.filter((c) => c.status === 'running').length;
+    const waitingNetwork = comments.filter((c) => c.status === 'waiting_network').length;
     const needsReview = comments.filter((c) => c.status === 'needs_review').length;
     const approved = comments.filter((c) => c.status === 'approved').length;
     const removed = comments.filter((c) => c.status === 'removed').length;
     const failed = comments.filter((c) => c.status === 'failed').length;
 
-    const completed = approved + removed + needsReview;
-    const evaluatedComments = comments.filter((c) => c.latencyMs && c.latencyMs > 0);
-    const avgLatency =
-      evaluatedComments.length > 0
-        ? Math.round(evaluatedComments.reduce((acc, c) => acc + (c.latencyMs || 0), 0) / evaluatedComments.length)
-        : 8000;
-
-    const etaSeconds = Math.round((queued * avgLatency) / 1000);
+    const completed = approved + removed + needsReview + failed;
     const progressPercent = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+    const latencies = comments.map((c) => c.latencyMs).filter((l): l is number => l !== undefined && l > 0);
+    const avgLatency = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 8000;
+    const etaSeconds = Math.round((queued * avgLatency) / 1000);
 
     return {
       total,
       queued,
       running,
+      waitingNetwork,
       needsReview,
       approved,
       removed,
       failed,
       completed,
+      progressPercent,
       avgLatency,
-      etaSeconds,
-      progressPercent
+      etaSeconds
     };
   }, [comments]);
 
-  // Sorting: Flagged first, then manual/in-progress, then ok, then decided
+  // Priority sorting: Flagged violations first -> pending -> ok -> finalized
   const sortedComments = useMemo(() => {
-    const getPriority = (c: Comment): number => {
-      // 1. Flagged violations needing human review
-      if (c.status === 'needs_review') {
-        if (c.modelLabel === 'spam' || c.modelLabel === 'insult' || c.modelLabel === 'rule_break') return 1;
-        if (c.modelLabel === 'invalid' || c.modelLabel === 'unsure') return 2;
-        if (c.modelLabel === 'ok') return 4;
-      }
-      // 2. In-flight or pending items
-      if (c.status === 'running') return 0;
-      if (c.status === 'queued' || c.status === 'waiting_network') return 3;
-      if (c.status === 'failed') return 2;
-      // 3. Human finalized decisions
-      if (c.status === 'approved' || c.status === 'removed') return 5;
-      return 6;
+    const priority = (c: Comment): number => {
+      if (c.status === 'approved' || c.status === 'removed') return 4;
+      if (c.modelLabel === 'spam' || c.modelLabel === 'insult' || c.modelLabel === 'rule_break') return 1;
+      if (c.status === 'needs_review' || c.modelLabel === 'unsure' || c.modelLabel === 'invalid') return 2;
+      if (c.modelLabel === 'ok') return 3;
+      return 2; // running, queued
     };
 
-    return [...comments].sort((a, b) => {
-      const pA = getPriority(a);
-      const pB = getPriority(b);
-      if (pA !== pB) return pA - pB;
-      return b.createdAt - a.createdAt;
-    });
+    return [...comments].sort((a, b) => priority(a) - priority(b));
   }, [comments]);
+
+  const getStatusBadge = (status: Status) => {
+    switch (status) {
+      case 'queued':
+        return <span style={{ color: '#94a3b8', fontSize: '12px' }}>⏳ Queued</span>;
+      case 'running':
+        return <span style={{ color: '#38bdf8', fontSize: '12px' }}>⚙️ Running...</span>;
+      case 'waiting_network':
+        return <span style={{ color: '#f59e0b', fontSize: '12px' }}>⏸ Waiting Network</span>;
+      case 'needs_review':
+        return <span style={{ color: '#f97316', fontSize: '12px', fontWeight: 600 }}>⚠️ Needs Review</span>;
+      case 'approved':
+        return <span style={{ color: '#10b981', fontSize: '12px', fontWeight: 600 }}>✓ APPROVED</span>;
+      case 'removed':
+        return <span style={{ color: '#ef4444', fontSize: '12px', fontWeight: 600 }}>✕ REMOVED</span>;
+      case 'failed':
+        return <span style={{ color: '#ef4444', fontSize: '12px', fontWeight: 600 }}>⚠️ FAILED</span>;
+    }
+  };
 
   const getLabelColor = (label?: string) => {
     switch (label) {
       case 'ok':
         return '#10b981';
       case 'spam':
-        return '#f59e0b';
-      case 'insult':
         return '#ef4444';
+      case 'insult':
+        return '#f43f5e';
       case 'rule_break':
-        return '#8b5cf6';
+        return '#f59e0b';
       case 'unsure':
-        return '#eab308';
-      case 'invalid':
+        return '#a855f7';
       default:
-        return '#64748b';
-    }
-  };
-
-  const getStatusBadge = (status: Comment['status']) => {
-    switch (status) {
-      case 'running':
-        return <span style={{ color: '#38bdf8', fontWeight: 600 }}>⚡ RUNNING</span>;
-      case 'queued':
-        return <span style={{ color: '#94a3b8' }}>QUEUED</span>;
-      case 'needs_review':
-        return <span style={{ color: '#f59e0b', fontWeight: 600 }}>NEEDS REVIEW</span>;
-      case 'approved':
-        return <span style={{ color: '#10b981', fontWeight: 600 }}>✓ APPROVED</span>;
-      case 'removed':
-        return <span style={{ color: '#ef4444', fontWeight: 600 }}>✕ REMOVED</span>;
-      case 'failed':
-        return <span style={{ color: '#f87171', fontWeight: 600 }}>FAILED</span>;
-      case 'waiting_network':
-        return <span style={{ color: '#eab308' }}>WAITING NETWORK</span>;
-      default:
-        return <span>{status}</span>;
+        return '#94a3b8';
     }
   };
 
   return (
-    <div style={{ maxWidth: '960px', margin: '30px auto', padding: '0 20px', fontFamily: 'system-ui, sans-serif' }}>
-      {/* Top Header */}
+    <div
+      style={{
+        maxWidth: '1000px',
+        margin: '0 auto',
+        padding: '24px 16px',
+        fontFamily: 'system-ui, -apple-system, sans-serif',
+        color: '#f8fafc',
+        backgroundColor: '#0f172a',
+        minHeight: '100vh'
+      }}
+    >
+      {/* Header Bar */}
       <header
         style={{
           display: 'flex',
@@ -446,19 +519,28 @@ export const App: React.FC = () => {
             Cloud Consent: {hasConsented ? 'Granted ✓' : 'Off (Local Only)'}
           </span>
 
+          {/* Accurate Gemma Status */}
           <span
             style={{
               padding: '4px 10px',
               borderRadius: '9999px',
-              backgroundColor: isDeviceReady ? '#064e3b' : '#1e293b',
-              color: isDeviceReady ? '#6ee7b7' : '#cbd5e1',
-              border: '1px solid #475569'
+              backgroundColor: !hasLocalSupport ? '#3f1d24' : isDeviceReady ? '#064e3b' : '#1e293b',
+              color: !hasLocalSupport ? '#fda4af' : isDeviceReady ? '#6ee7b7' : '#cbd5e1',
+              border: '1px solid',
+              borderColor: !hasLocalSupport ? '#9f1239' : '#475569'
             }}
+            title={
+              !hasLocalSupport
+                ? 'Prompt API not detected. Enable chrome://flags/#gemma4-for-built-in-ai in Chrome 158+.'
+                : isDeviceReady
+                  ? 'Gemma 4 model initialized and ready.'
+                  : 'Gemma 4 detected. Click Init Local Gemma to initialize.'
+            }
           >
-            Gemma: {isDeviceReady ? 'Ready' : 'Not Initialized'}
+            Gemma: {!hasLocalSupport ? 'Unsupported' : isDeviceReady ? 'Ready' : 'Not Initialized'}
           </span>
 
-          {!isDeviceReady && (
+          {hasLocalSupport && !isDeviceReady && (
             <button
               onClick={handleInitDevice}
               disabled={isInitializingDevice}
@@ -502,640 +584,749 @@ export const App: React.FC = () => {
       ) : (
         <>
           {/* Synthetic Text Banner */}
-      <div
-        style={{
-          backgroundColor: '#1e293b',
-          borderLeft: '4px solid #f59e0b',
-          padding: '10px 14px',
-          borderRadius: '4px',
-          marginBottom: '20px',
-          fontSize: '13px',
-          color: '#cbd5e1'
-        }}
-      >
-        <strong style={{ color: '#f59e0b' }}>⚠️ Synthetic Comments Only:</strong> In accordance with project guardrails,
-        never ingest real personal data, private user messages, or sensitive PII. A human moderator makes every final decision.
-        <span style={{ display: 'block', marginTop: '4px', color: '#94a3b8', fontSize: '12px' }}>
-          🔒 PII regex masking is applied to cloud payloads (emails, phones, @handles masked; masking is not a replacement for DLP).
-        </span>
-      </div>
-
-      {/* Rules Update Re-run Offer Banner */}
-      {showRulesOffer && (
-        <div
-          style={{
-            backgroundColor: '#1e1b4b',
-            border: '1px solid #6366f1',
-            padding: '12px 16px',
-            borderRadius: '6px',
-            marginBottom: '20px',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '12px'
-          }}
-        >
-          <div>
-            <strong style={{ color: '#a5b4fc' }}>Rules updated (v{rulesVersion}):</strong>{' '}
-            <span style={{ color: '#cbd5e1', fontSize: '13px' }}>
-              Would you like to re-run classification for unreviewed items using the new rules?
+          <div
+            style={{
+              backgroundColor: '#1e293b',
+              borderLeft: '4px solid #f59e0b',
+              padding: '10px 14px',
+              borderRadius: '4px',
+              marginBottom: '20px',
+              fontSize: '13px',
+              color: '#cbd5e1'
+            }}
+          >
+            <strong style={{ color: '#f59e0b' }}>⚠️ Synthetic Comments Only:</strong> In accordance with project guardrails,
+            never ingest real personal data, private user messages, or sensitive PII. A human moderator makes every final decision.
+            <span style={{ display: 'block', marginTop: '4px', color: '#94a3b8', fontSize: '12px' }}>
+              🔒 PII regex masking is applied to cloud payloads (emails, international phones, @handles masked).
             </span>
           </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <button
-              onClick={handleReRunUnreviewed}
+
+          {/* Rules Update Re-run Offer Banner */}
+          {showRulesOffer && (
+            <div
               style={{
-                backgroundColor: '#4f46e5',
-                color: '#fff',
-                border: 'none',
-                padding: '6px 14px',
-                borderRadius: '4px',
-                cursor: 'pointer',
-                fontSize: '13px',
-                fontWeight: 600
+                backgroundColor: '#1e1b4b',
+                border: '1px solid #6366f1',
+                padding: '12px 16px',
+                borderRadius: '6px',
+                marginBottom: '20px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: '12px'
               }}
             >
-              Re-run Unreviewed
-            </button>
-            <button
-              onClick={() => setShowRulesOffer(false)}
-              style={{
-                backgroundColor: 'transparent',
-                color: '#94a3b8',
-                border: '1px solid #475569',
-                padding: '6px 12px',
-                borderRadius: '4px',
-                cursor: 'pointer',
-                fontSize: '13px'
-              }}
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Collapsible Moderator Rules Panel */}
-      <div
-        style={{
-          backgroundColor: '#1e293b',
-          borderRadius: '8px',
-          border: '1px solid #334155',
-          marginBottom: '20px',
-          overflow: 'hidden'
-        }}
-      >
-        <div
-          onClick={() => setIsRulesPanelOpen(!isRulesPanelOpen)}
-          style={{
-            padding: '14px 18px',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            cursor: 'pointer',
-            backgroundColor: '#1e293b'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontSize: '16px', fontWeight: 600, color: '#f8fafc' }}>
-              Moderator Rules (v{rulesVersion})
-            </span>
-            <span style={{ fontSize: '12px', color: '#94a3b8', backgroundColor: '#0f172a', padding: '2px 8px', borderRadius: '4px' }}>
-              {rules.length} / 5 active
-            </span>
-          </div>
-          <span style={{ color: '#94a3b8', fontSize: '14px' }}>
-            {isRulesPanelOpen ? '▲ Collapse' : '▼ Expand'}
-          </span>
-        </div>
-
-        {isRulesPanelOpen && (
-          <div style={{ padding: '0 18px 18px 18px', borderTop: '1px solid #334155' }}>
-            <p style={{ margin: '12px 0', fontSize: '13px', color: '#94a3b8' }}>
-              Configure up to 5 custom forum rules (max 160 characters each). When no rules are specified,
-              <code>rule_break</code> is disabled. Modifying rules bumps the rules version and offers re-evaluation.
-            </p>
-
-            {rules.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '14px' }}>
-                {rules.map((rule, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      backgroundColor: '#0f172a',
-                      padding: '8px 12px',
-                      borderRadius: '4px',
-                      fontSize: '13px'
-                    }}
-                  >
-                    <span>
-                      <strong style={{ color: '#8b5cf6' }}>Rule {idx + 1}:</strong> {rule}
-                    </span>
-                    <button
-                      onClick={() => handleDeleteRule(idx)}
-                      style={{
-                        backgroundColor: 'transparent',
-                        color: '#ef4444',
-                        border: 'none',
-                        cursor: 'pointer',
-                        fontSize: '13px',
-                        padding: '2px 6px'
-                      }}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                ))}
+              <div>
+                <strong style={{ color: '#a5b4fc' }}>Rules updated (v{rulesVersion}):</strong>{' '}
+                <span style={{ color: '#cbd5e1', fontSize: '13px' }}>
+                  Would you like to re-run classification for unreviewed items using the new rules?
+                </span>
               </div>
-            )}
-
-            {rules.length < 5 && (
-              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                <input
-                  type="text"
-                  maxLength={160}
-                  value={newRuleInput}
-                  onChange={(e) => setNewRuleInput(e.target.value)}
-                  placeholder="e.g. No posting external telegram channels or referral codes"
-                  style={{
-                    flex: 1,
-                    backgroundColor: '#0f172a',
-                    color: '#f8fafc',
-                    border: '1px solid #475569',
-                    padding: '8px 12px',
-                    borderRadius: '6px',
-                    fontSize: '13px'
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleAddRule();
-                  }}
-                />
+              <div style={{ display: 'flex', gap: '8px' }}>
                 <button
-                  onClick={handleAddRule}
-                  disabled={!newRuleInput.trim()}
+                  onClick={handleReRunUnreviewed}
                   style={{
-                    backgroundColor: '#8b5cf6',
+                    backgroundColor: '#4f46e5',
                     color: '#fff',
                     border: 'none',
-                    padding: '8px 14px',
-                    borderRadius: '6px',
-                    cursor: !newRuleInput.trim() ? 'not-allowed' : 'pointer',
+                    padding: '6px 14px',
+                    borderRadius: '4px',
+                    cursor: 'pointer',
                     fontSize: '13px',
                     fontWeight: 600
                   }}
                 >
-                  + Add Rule
+                  Re-run Unreviewed
                 </button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Missing Config Alert */}
-      {!configStatus.valid && (
-        <div
-          style={{
-            backgroundColor: '#450a0a',
-            border: '1px solid #ef4444',
-            padding: '12px',
-            borderRadius: '6px',
-            marginBottom: '20px',
-            color: '#fecaca',
-            fontSize: '13px'
-          }}
-        >
-          <strong>Missing .env.local configuration:</strong> {configStatus.missingKeys.join(', ')}
-        </div>
-      )}
-
-      {/* Error Message Alert */}
-      {errorMessage && (
-        <div
-          style={{
-            backgroundColor: '#450a0a',
-            border: '1px solid #ef4444',
-            padding: '12px',
-            borderRadius: '6px',
-            marginBottom: '20px',
-            color: '#fecaca',
-            fontSize: '13px'
-          }}
-        >
-          <strong>Error:</strong> {errorMessage}
-        </div>
-      )}
-
-      {/* Queue Control Toolbar */}
-      <div
-        style={{
-          backgroundColor: '#1e293b',
-          padding: '16px',
-          borderRadius: '8px',
-          border: '1px solid #334155',
-          marginBottom: '20px',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '12px'
-        }}
-      >
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <button
-            onClick={handleLoadSamples}
-            style={{
-              backgroundColor: '#3b82f6',
-              color: '#fff',
-              border: 'none',
-              padding: '8px 14px',
-              borderRadius: '6px',
-              cursor: 'pointer',
-              fontWeight: 600,
-              fontSize: '13px'
-            }}
-          >
-            + Load 20 Synthetic Samples
-          </button>
-
-          <button
-            onClick={() => handleAddCustomComment('यह एक हिंदी टिप्पणी है। क्या यह सुरक्षित है?')}
-            style={{
-              backgroundColor: '#0284c7',
-              color: '#fff',
-              border: 'none',
-              padding: '8px 12px',
-              borderRadius: '6px',
-              cursor: 'pointer',
-              fontSize: '13px'
-            }}
-            title="Adds a sample Devanagari/Hindi comment to test routing and consent gate"
-          >
-            + Add Hindi Sample
-          </button>
-
-          <button
-            onClick={() => handleAddCustomComment('Join our exclusive community channel at t.me/vip_signals_now!')}
-            style={{
-              backgroundColor: '#6366f1',
-              color: '#fff',
-              border: 'none',
-              padding: '8px 12px',
-              borderRadius: '6px',
-              cursor: 'pointer',
-              fontSize: '13px'
-            }}
-            title="Adds a comment that triggers Rule 1 if rule added"
-          >
-            + Add Telegram Link Sample
-          </button>
-
-          <button
-            onClick={handleTogglePause}
-            style={{
-              backgroundColor: isPaused ? '#10b981' : '#f59e0b',
-              color: '#fff',
-              border: 'none',
-              padding: '8px 14px',
-              borderRadius: '6px',
-              cursor: 'pointer',
-              fontWeight: 600,
-              fontSize: '13px'
-            }}
-          >
-            {isPaused ? '▶ Resume Queue' : '⏸ Pause Queue'}
-          </button>
-
-          {stats.failed > 0 && (
-            <button
-              onClick={handleRetryFailed}
-              style={{
-                backgroundColor: '#dc2626',
-                color: '#fff',
-                border: 'none',
-                padding: '8px 14px',
-                borderRadius: '6px',
-                cursor: 'pointer',
-                fontWeight: 600,
-                fontSize: '13px'
-              }}
-            >
-              Retry Failed ({stats.failed})
-            </button>
-          )}
-
-          <button
-            onClick={handleClearAll}
-            style={{
-              backgroundColor: '#334155',
-              color: '#94a3b8',
-              border: 'none',
-              padding: '8px 14px',
-              borderRadius: '6px',
-              cursor: 'pointer',
-              fontSize: '13px'
-            }}
-          >
-            Clear All
-          </button>
-        </div>
-      </div>
-
-      {/* Progress & Metrics Card */}
-      <div
-        role="region"
-        aria-label="Moderation Queue Status"
-        style={{
-          backgroundColor: '#1e293b',
-          padding: '16px',
-          borderRadius: '8px',
-          border: '1px solid #334155',
-          marginBottom: '24px'
-        }}
-      >
-        <div
-          aria-live="polite"
-          aria-atomic="true"
-          style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}
-        >
-          <span>
-            Queue Progress: <strong>{stats.completed}</strong> / {stats.total} processed ({stats.progressPercent}%)
-          </span>
-          {stats.queued > 0 && (
-            <span style={{ color: '#38bdf8' }}>
-              Estimated time remaining: ~{stats.etaSeconds}s (based on ~{(stats.avgLatency / 1000).toFixed(1)}s avg)
-            </span>
-          )}
-        </div>
-
-        {/* Progress Bar */}
-        <div style={{ width: '100%', height: '8px', backgroundColor: '#0f172a', borderRadius: '4px', overflow: 'hidden', marginBottom: '12px' }}>
-          <div
-            style={{
-              width: `${stats.progressPercent}%`,
-              height: '100%',
-              backgroundColor: '#38bdf8',
-              transition: 'width 0.3s ease'
-            }}
-          />
-        </div>
-
-        {/* Quick Stats Grid */}
-        <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '13px', color: '#94a3b8' }}>
-          <span>Queued: <strong style={{ color: '#f8fafc' }}>{stats.queued}</strong></span>
-          <span>Running: <strong style={{ color: '#38bdf8' }}>{stats.running}</strong></span>
-          <span>Needs Review: <strong style={{ color: '#f59e0b' }}>{stats.needsReview}</strong></span>
-          <span>Approved: <strong style={{ color: '#10b981' }}>{stats.approved}</strong></span>
-          <span>Removed: <strong style={{ color: '#ef4444' }}>{stats.removed}</strong></span>
-          {stats.failed > 0 && (
-            <span>Failed: <strong style={{ color: '#f87171' }}>{stats.failed}</strong></span>
-          )}
-        </div>
-      </div>
-
-      {/* Queue Items */}
-      <section>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-          <h2 style={{ margin: 0, fontSize: '18px', color: '#f8fafc' }}>
-            Moderation Queue ({sortedComments.length})
-          </h2>
-          <span style={{ fontSize: '12px', color: '#94a3b8' }}>
-            Sorted: Flagged violations first → Pending → OK → Finalized
-          </span>
-        </div>
-
-        {sortedComments.length === 0 ? (
-          <div
-            style={{
-              textAlign: 'center',
-              padding: '40px 20px',
-              backgroundColor: '#1e293b',
-              borderRadius: '8px',
-              border: '1px dashed #475569',
-              color: '#94a3b8'
-            }}
-          >
-            No comments in queue. Click <strong>"+ Load 20 Synthetic Samples"</strong> to start.
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            {sortedComments.map((comment) => {
-              const isFinalized = comment.status === 'approved' || comment.status === 'removed';
-              const isExplaining = explainingIds[comment.id] || false;
-              const isCheckingCloud = checkingCloudIds[comment.id] || false;
-
-              return (
-                <div
-                  key={comment.id}
+                <button
+                  onClick={() => setShowRulesOffer(false)}
                   style={{
-                    backgroundColor: '#1e293b',
-                    borderRadius: '8px',
-                    border: '1px solid #334155',
-                    padding: '16px',
-                    opacity: isFinalized ? 0.75 : 1
+                    backgroundColor: 'transparent',
+                    color: '#94a3b8',
+                    border: '1px solid #475569',
+                    padding: '6px 12px',
+                    borderRadius: '4px',
+                    cursor: 'pointer',
+                    fontSize: '13px'
                   }}
                 >
-                  {/* Card Header */}
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', fontSize: '12px' }}>
-                    <span style={{ color: '#64748b' }}>ID: {comment.id} (Rules: v{comment.rulesVersion})</span>
-                    <div>{getStatusBadge(comment.status)}</div>
-                  </div>
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
 
-                  {/* Comment Text (Rendered as untrusted plain text) */}
-                  <div
-                    style={{
-                      fontSize: '15px',
-                      color: '#f8fafc',
-                      marginBottom: '12px',
-                      lineHeight: '1.4',
-                      wordBreak: 'break-word',
-                      whiteSpace: 'pre-wrap'
-                    }}
-                  >
-                    {comment.text}
-                  </div>
+          {/* Collapsible Moderator Rules Panel */}
+          <div
+            style={{
+              backgroundColor: '#1e293b',
+              borderRadius: '8px',
+              border: '1px solid #334155',
+              marginBottom: '20px',
+              overflow: 'hidden'
+            }}
+          >
+            <div
+              onClick={() => setIsRulesPanelOpen(!isRulesPanelOpen)}
+              style={{
+                padding: '14px 18px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                cursor: 'pointer',
+                backgroundColor: '#1e293b'
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{ fontSize: '16px' }}>📜</span>
+                <span style={{ fontWeight: 600, fontSize: '14px', color: '#f8fafc' }}>
+                  Community Rules (v{rulesVersion}) — {rules.length} active (max 5)
+                </span>
+              </div>
+              <span style={{ color: '#94a3b8', fontSize: '13px' }}>{isRulesPanelOpen ? '▲ Hide' : '▼ Manage'}</span>
+            </div>
 
-                  {/* Route Reason Banner */}
-                  {comment.routeReason && (
-                    <div style={{ fontSize: '12px', color: '#f59e0b', marginBottom: '8px' }}>
-                      ℹ️ {comment.routeReason}
-                    </div>
-                  )}
+            {isRulesPanelOpen && (
+              <div style={{ padding: '16px 18px', borderTop: '1px solid #334155', backgroundColor: '#0f172a' }}>
+                <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#94a3b8' }}>
+                  Custom rules refine model classification. If violation occurs, comments are suggested as <code>rule_break</code>.
+                  (Max 5 rules, up to 160 characters each).
+                </p>
 
-                  {/* Inference AI Suggestion Details */}
-                  {comment.modelLabel && (
-                    <div
+                <ul style={{ margin: '0 0 16px 0', padding: 0, listStyle: 'none' }}>
+                  {rules.map((rule, idx) => (
+                    <li
+                      key={idx}
                       style={{
-                        backgroundColor: '#0f172a',
-                        padding: '10px 12px',
-                        borderRadius: '6px',
-                        marginBottom: '12px',
                         display: 'flex',
-                        alignItems: 'center',
                         justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: '8px',
+                        alignItems: 'center',
+                        padding: '8px 12px',
+                        backgroundColor: '#1e293b',
+                        borderRadius: '6px',
+                        marginBottom: '8px',
                         fontSize: '13px'
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <span style={{ color: '#94a3b8' }}>Suggested Label:</span>
-                        <span
-                          style={{
-                            fontWeight: 700,
-                            color: getLabelColor(comment.modelLabel),
-                            textTransform: 'uppercase'
-                          }}
-                        >
-                          {comment.modelLabel}
-                        </span>
-                      </div>
+                      <span>
+                        <strong>Rule {idx + 1}:</strong> {rule}
+                      </span>
+                      <button
+                        onClick={() => handleDeleteRule(idx)}
+                        style={{
+                          backgroundColor: 'transparent',
+                          color: '#ef4444',
+                          border: 'none',
+                          cursor: 'pointer',
+                          fontSize: '12px'
+                        }}
+                      >
+                        ✕ Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
 
-                      <div style={{ display: 'flex', gap: '12px', color: '#64748b', fontSize: '12px' }}>
-                        {comment.source && <span>Source: {comment.source === 'on_device' ? 'Local Gemma' : 'Cloud Gemini'}</span>}
-                        {comment.latencyMs !== undefined && <span>Latency: {comment.latencyMs}ms</span>}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* On-Demand Explanation Display */}
-                  {comment.explanation && (
-                    <div
+                {rules.length < 5 && (
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      maxLength={160}
+                      value={newRuleInput}
+                      onChange={(e) => setNewRuleInput(e.target.value)}
+                      placeholder="e.g. No advertising discord or telegram channel links"
                       style={{
-                        backgroundColor: '#0f172a',
-                        borderLeft: '3px solid #38bdf8',
+                        flex: 1,
                         padding: '8px 12px',
-                        borderRadius: '4px',
+                        backgroundColor: '#1e293b',
+                        border: '1px solid #475569',
+                        borderRadius: '6px',
+                        color: '#f8fafc',
+                        fontSize: '13px'
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleAddRule();
+                      }}
+                    />
+                    <button
+                      onClick={handleAddRule}
+                      disabled={!newRuleInput.trim()}
+                      style={{
+                        backgroundColor: '#2563eb',
+                        color: '#fff',
+                        border: 'none',
+                        padding: '8px 16px',
+                        borderRadius: '6px',
+                        cursor: newRuleInput.trim() ? 'pointer' : 'not-allowed',
                         fontSize: '13px',
-                        color: '#cbd5e1',
-                        marginBottom: '12px'
+                        fontWeight: 600
                       }}
                     >
-                      <strong style={{ color: '#38bdf8' }}>Reason:</strong> {comment.explanation}
-                    </div>
-                  )}
+                      + Add Rule
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
-                  {/* Moderator Decision Controls */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: '10px',
-                      paddingTop: '8px',
-                      borderTop: '1px solid #334155'
-                    }}
-                  >
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <button
-                        onClick={() => handleApprove(comment.id)}
-                        disabled={comment.status === 'approved'}
+          {/* Config Error Banner */}
+          {!configStatus.valid && (
+            <div
+              style={{
+                backgroundColor: '#450a0a',
+                border: '1px solid #dc2626',
+                padding: '12px',
+                borderRadius: '6px',
+                marginBottom: '20px',
+                color: '#fecaca',
+                fontSize: '13px'
+              }}
+            >
+              <strong>Configuration Warning:</strong> Missing Firebase credentials ({configStatus.missingKeys.join(', ')}).
+              Cloud calls will fail. Check <code>.env.local</code>.
+            </div>
+          )}
+
+          {errorMessage && (
+            <div
+              style={{
+                backgroundColor: '#450a0a',
+                border: '1px solid #dc2626',
+                padding: '12px',
+                borderRadius: '6px',
+                marginBottom: '20px',
+                color: '#fecaca',
+                fontSize: '13px'
+              }}
+            >
+              {errorMessage}
+            </div>
+          )}
+
+          {/* Action Toolbar */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '20px' }}>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                onClick={handleLoadSamples}
+                style={{
+                  backgroundColor: '#3b82f6',
+                  color: '#fff',
+                  border: 'none',
+                  padding: '8px 14px',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  fontSize: '13px'
+                }}
+              >
+                + Load 20 Synthetic Samples
+              </button>
+
+              <button
+                onClick={() => setShowAddModal(true)}
+                style={{
+                  backgroundColor: '#0284c7',
+                  color: '#fff',
+                  border: 'none',
+                  padding: '8px 14px',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  fontSize: '13px'
+                }}
+              >
+                + Add / Import Comments
+              </button>
+
+              <button
+                onClick={handleExportCsv}
+                style={{
+                  backgroundColor: '#059669',
+                  color: '#fff',
+                  border: 'none',
+                  padding: '8px 14px',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  fontSize: '13px'
+                }}
+                title="Exports queue data safely sanitized against CSV formula injection"
+              >
+                📥 Export CSV
+              </button>
+
+              <button
+                onClick={handleTogglePause}
+                style={{
+                  backgroundColor: isPaused ? '#10b981' : '#f59e0b',
+                  color: '#fff',
+                  border: 'none',
+                  padding: '8px 14px',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  fontSize: '13px'
+                }}
+              >
+                {isPaused ? '▶ Resume Queue' : '⏸ Pause Queue'}
+              </button>
+
+              {stats.failed > 0 && (
+                <button
+                  onClick={handleRetryFailed}
+                  style={{
+                    backgroundColor: '#dc2626',
+                    color: '#fff',
+                    border: 'none',
+                    padding: '8px 14px',
+                    borderRadius: '6px',
+                    cursor: 'pointer',
+                    fontWeight: 600,
+                    fontSize: '13px'
+                  }}
+                >
+                  Retry Failed ({stats.failed})
+                </button>
+              )}
+
+              <button
+                onClick={handleClearAll}
+                style={{
+                  backgroundColor: '#334155',
+                  color: '#94a3b8',
+                  border: 'none',
+                  padding: '8px 14px',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  fontSize: '13px'
+                }}
+              >
+                Clear All
+              </button>
+            </div>
+          </div>
+
+          {/* Progress & Metrics Card */}
+          <div
+            role="region"
+            aria-label="Moderation Queue Status"
+            style={{
+              backgroundColor: '#1e293b',
+              padding: '16px',
+              borderRadius: '8px',
+              border: '1px solid #334155',
+              marginBottom: '24px'
+            }}
+          >
+            <div
+              aria-live="polite"
+              aria-atomic="true"
+              style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}
+            >
+              <span>
+                Queue Progress: <strong>{stats.completed}</strong> / {stats.total} processed ({stats.progressPercent}%)
+              </span>
+              {stats.queued > 0 && (
+                <span style={{ color: '#38bdf8' }}>
+                  Estimated time remaining: ~{stats.etaSeconds}s (based on ~{(stats.avgLatency / 1000).toFixed(1)}s avg)
+                </span>
+              )}
+            </div>
+
+            {/* Progress Bar */}
+            <div style={{ width: '100%', height: '8px', backgroundColor: '#0f172a', borderRadius: '4px', overflow: 'hidden', marginBottom: '12px' }}>
+              <div
+                style={{
+                  width: `${stats.progressPercent}%`,
+                  height: '100%',
+                  backgroundColor: '#38bdf8',
+                  transition: 'width 0.3s ease'
+                }}
+              />
+            </div>
+
+            {/* Quick Stats Grid */}
+            <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '13px', color: '#94a3b8' }}>
+              <span>Queued: <strong style={{ color: '#f8fafc' }}>{stats.queued}</strong></span>
+              <span>Running: <strong style={{ color: '#38bdf8' }}>{stats.running}</strong></span>
+              <span>Needs Review: <strong style={{ color: '#f97316' }}>{stats.needsReview}</strong></span>
+              <span>Approved: <strong style={{ color: '#10b981' }}>{stats.approved}</strong></span>
+              <span>Removed: <strong style={{ color: '#ef4444' }}>{stats.removed}</strong></span>
+              {stats.waitingNetwork > 0 && (
+                <span>Waiting Net: <strong style={{ color: '#f59e0b' }}>{stats.waitingNetwork}</strong></span>
+              )}
+              {stats.failed > 0 && (
+                <span>Failed: <strong style={{ color: '#ef4444' }}>{stats.failed}</strong></span>
+              )}
+            </div>
+          </div>
+
+          {/* Queue Items */}
+          <section>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+              <h2 style={{ margin: 0, fontSize: '18px', color: '#f8fafc' }}>
+                Moderation Queue ({sortedComments.length})
+              </h2>
+              <span style={{ fontSize: '12px', color: '#94a3b8' }}>
+                Sorted: Flagged violations first → Pending → OK → Finalized
+              </span>
+            </div>
+
+            {sortedComments.length === 0 ? (
+              <div
+                style={{
+                  textAlign: 'center',
+                  padding: '40px 20px',
+                  backgroundColor: '#1e293b',
+                  borderRadius: '8px',
+                  border: '1px dashed #475569',
+                  color: '#94a3b8'
+                }}
+              >
+                No comments in queue. Click <strong>"+ Load 20 Synthetic Samples"</strong> or <strong>"+ Add / Import Comments"</strong> to start.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                {sortedComments.map((comment) => {
+                  const isFinalized = comment.status === 'approved' || comment.status === 'removed';
+                  const isExplaining = explainingIds[comment.id] || false;
+                  const isCheckingCloud = checkingCloudIds[comment.id] || false;
+                  const errorDetails = comment.errorCode ? (APP_ERRORS[comment.errorCode as AppErrorCode] || mapErrorToAppError(comment.errorCode)) : null;
+
+                  return (
+                    <div
+                      key={comment.id}
+                      style={{
+                        backgroundColor: '#1e293b',
+                        borderRadius: '8px',
+                        border: '1px solid #334155',
+                        padding: '16px',
+                        opacity: isFinalized ? 0.75 : 1
+                      }}
+                    >
+                      {/* Card Header */}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', fontSize: '12px' }}>
+                        <span style={{ color: '#64748b' }}>ID: {comment.id} (Rules: v{comment.rulesVersion})</span>
+                        <div>{getStatusBadge(comment.status)}</div>
+                      </div>
+
+                      {/* Comment Text (Rendered as untrusted plain text) */}
+                      <div
                         style={{
-                          backgroundColor: comment.status === 'approved' ? '#064e3b' : '#10b981',
-                          color: '#fff',
-                          border: 'none',
-                          padding: '6px 12px',
-                          borderRadius: '6px',
-                          cursor: comment.status === 'approved' ? 'default' : 'pointer',
-                          fontSize: '13px',
-                          fontWeight: 600
+                          fontSize: '15px',
+                          color: '#f8fafc',
+                          marginBottom: '12px',
+                          lineHeight: '1.4',
+                          wordBreak: 'break-word',
+                          whiteSpace: 'pre-wrap'
                         }}
                       >
-                        ✓ Approve
-                      </button>
+                        {comment.text}
+                      </div>
 
-                      <button
-                        onClick={() => handleRemove(comment.id)}
-                        disabled={comment.status === 'removed'}
-                        title="Removes comment in this application moderation view only"
-                        style={{
-                          backgroundColor: comment.status === 'removed' ? '#450a0a' : '#ef4444',
-                          color: '#fff',
-                          border: 'none',
-                          padding: '6px 12px',
-                          borderRadius: '6px',
-                          cursor: comment.status === 'removed' ? 'default' : 'pointer',
-                          fontSize: '13px',
-                          fontWeight: 600
-                        }}
-                      >
-                        ✕ Remove <span style={{ fontSize: '10px', opacity: 0.8 }}>(in this app only)</span>
-                      </button>
-
-                      {/* On-demand Explain Button */}
-                      {comment.modelLabel && (
-                        <button
-                          onClick={() => handleExplain(comment)}
-                          disabled={isExplaining}
-                          style={{
-                            backgroundColor: '#334155',
-                            color: '#cbd5e1',
-                            border: '1px solid #475569',
-                            padding: '6px 10px',
-                            borderRadius: '6px',
-                            cursor: isExplaining ? 'not-allowed' : 'pointer',
-                            fontSize: '12px'
-                          }}
-                        >
-                          {isExplaining ? 'Explaining...' : '💬 Explain'}
-                        </button>
+                      {/* Route Reason Banner */}
+                      {comment.routeReason && (
+                        <div style={{ fontSize: '12px', color: '#f59e0b', marginBottom: '8px' }}>
+                          ℹ️ {comment.routeReason}
+                        </div>
                       )}
 
-                      {/* Check in Cloud Button */}
-                      <button
-                        onClick={() => handleCheckInCloud(comment)}
-                        disabled={isCheckingCloud}
-                        title="Evaluates comment in cloud (obeys consent)"
+                      {/* Error Details Banner */}
+                      {errorDetails && (
+                        <div
+                          style={{
+                            backgroundColor: '#450a0a',
+                            borderLeft: '3px solid #ef4444',
+                            padding: '8px 12px',
+                            borderRadius: '4px',
+                            fontSize: '13px',
+                            color: '#fecaca',
+                            marginBottom: '12px'
+                          }}
+                        >
+                          <div>
+                            <strong style={{ color: '#f87171' }}>Error ({errorDetails.code}):</strong> {errorDetails.message}
+                          </div>
+                          <div style={{ marginTop: '4px', fontSize: '12px', color: '#fca5a5' }}>
+                            💡 <strong>Next Step:</strong> {errorDetails.nextStep}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Inference AI Suggestion Details */}
+                      {comment.modelLabel && comment.modelLabel !== 'invalid' && (
+                        <div
+                          style={{
+                            backgroundColor: '#0f172a',
+                            padding: '10px 12px',
+                            borderRadius: '6px',
+                            marginBottom: '12px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: '8px',
+                            fontSize: '13px'
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                            <span style={{ color: '#94a3b8' }}>Suggested Label:</span>
+                            <span
+                              style={{
+                                fontWeight: 700,
+                                color: getLabelColor(comment.modelLabel),
+                                textTransform: 'uppercase'
+                              }}
+                            >
+                              {comment.modelLabel}
+                            </span>
+                          </div>
+
+                          <div style={{ display: 'flex', gap: '12px', color: '#64748b', fontSize: '12px' }}>
+                            {comment.source && (
+                              <span>Source: {comment.source === 'on_device' ? 'Local Gemma' : 'Cloud Gemini'}</span>
+                            )}
+                            {comment.latencyMs !== undefined && <span>Latency: {comment.latencyMs}ms</span>}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* On-Demand Explanation Display */}
+                      {comment.explanation && (
+                        <div
+                          style={{
+                            backgroundColor: '#0f172a',
+                            borderLeft: '3px solid #38bdf8',
+                            padding: '8px 12px',
+                            borderRadius: '4px',
+                            fontSize: '13px',
+                            color: '#cbd5e1',
+                            marginBottom: '12px'
+                          }}
+                        >
+                          <strong style={{ color: '#38bdf8' }}>Reason:</strong> {comment.explanation}
+                        </div>
+                      )}
+
+                      {/* Moderator Decision Controls */}
+                      <div
                         style={{
-                          backgroundColor: '#1e293b',
-                          color: '#38bdf8',
-                          border: '1px solid #0284c7',
-                          padding: '6px 10px',
-                          borderRadius: '6px',
-                          cursor: isCheckingCloud ? 'not-allowed' : 'pointer',
-                          fontSize: '12px'
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: '10px',
+                          paddingTop: '8px',
+                          borderTop: '1px solid #334155'
                         }}
                       >
-                        {isCheckingCloud ? 'Checking Cloud...' : '☁️ Check in Cloud'}
-                      </button>
-                    </div>
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                          <button
+                            onClick={() => handleApprove(comment.id)}
+                            disabled={comment.status === 'approved'}
+                            style={{
+                              backgroundColor: comment.status === 'approved' ? '#064e3b' : '#10b981',
+                              color: '#fff',
+                              border: 'none',
+                              padding: '6px 12px',
+                              borderRadius: '6px',
+                              cursor: comment.status === 'approved' ? 'default' : 'pointer',
+                              fontSize: '13px',
+                              fontWeight: 600
+                            }}
+                          >
+                            ✓ Approve
+                          </button>
 
-                    {/* Relabel human action */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <label style={{ fontSize: '12px', color: '#94a3b8' }}>Relabel:</label>
-                      <select
-                        value={comment.humanLabel || comment.modelLabel || 'ok'}
-                        onChange={(e) => handleRelabel(comment.id, e.target.value as Label)}
-                        style={{
-                          backgroundColor: '#0f172a',
-                          color: '#f8fafc',
-                          border: '1px solid #475569',
-                          padding: '4px 8px',
-                          borderRadius: '4px',
-                          fontSize: '12px'
-                        }}
-                      >
-                        {VALID_LABELS.map((label) => (
-                          <option key={label} value={label}>
-                            {label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                          <button
+                            onClick={() => handleRemove(comment.id)}
+                            disabled={comment.status === 'removed'}
+                            title="Removes comment in this application moderation view only"
+                            style={{
+                              backgroundColor: comment.status === 'removed' ? '#450a0a' : '#ef4444',
+                              color: '#fff',
+                              border: 'none',
+                              padding: '6px 12px',
+                              borderRadius: '6px',
+                              cursor: comment.status === 'removed' ? 'default' : 'pointer',
+                              fontSize: '13px',
+                              fontWeight: 600
+                            }}
+                          >
+                            ✕ Remove <span style={{ fontSize: '10px', opacity: 0.8 }}>(in this app only)</span>
+                          </button>
 
+                          {/* On-demand Explain Button */}
+                          {comment.modelLabel && (
+                            <button
+                              onClick={() => handleExplain(comment)}
+                              disabled={isExplaining}
+                              style={{
+                                backgroundColor: '#334155',
+                                color: '#cbd5e1',
+                                border: '1px solid #475569',
+                                padding: '6px 10px',
+                                borderRadius: '6px',
+                                cursor: isExplaining ? 'not-allowed' : 'pointer',
+                                fontSize: '12px'
+                              }}
+                            >
+                              {isExplaining ? 'Explaining...' : '💬 Explain'}
+                            </button>
+                          )}
+
+                          {/* Check in Cloud Button */}
+                          <button
+                            onClick={() => handleCheckInCloud(comment)}
+                            disabled={isCheckingCloud}
+                            title="Evaluates comment in cloud (obeys consent)"
+                            style={{
+                              backgroundColor: '#1e293b',
+                              color: '#38bdf8',
+                              border: '1px solid #0284c7',
+                              padding: '6px 10px',
+                              borderRadius: '6px',
+                              cursor: isCheckingCloud ? 'not-allowed' : 'pointer',
+                              fontSize: '12px'
+                            }}
+                          >
+                            {isCheckingCloud ? 'Checking Cloud...' : '☁️ Check in Cloud'}
+                          </button>
+                        </div>
+
+                        {/* Relabel human action */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <label style={{ fontSize: '12px', color: '#94a3b8' }}>Relabel:</label>
+                          <select
+                            value={comment.humanLabel || comment.modelLabel || 'ok'}
+                            onChange={(e) => handleRelabel(comment.id, e.target.value as Label)}
+                            style={{
+                              backgroundColor: '#0f172a',
+                              color: '#f8fafc',
+                              border: '1px solid #475569',
+                              padding: '4px 8px',
+                              borderRadius: '4px',
+                              fontSize: '12px'
+                            }}
+                          >
+                            {VALID_LABELS.map((label) => (
+                              <option key={label} value={label}>
+                                {label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         </>
+      )}
+
+      {/* Add / Import Comments Modal */}
+      {showAddModal && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: 'rgba(0, 0, 0, 0.75)',
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            zIndex: 1000,
+            padding: '20px'
+          }}
+        >
+          <div
+            style={{
+              backgroundColor: '#1e293b',
+              borderRadius: '8px',
+              border: '1px solid #475569',
+              maxWidth: '600px',
+              width: '100%',
+              padding: '24px',
+              boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)'
+            }}
+          >
+            <h2 style={{ margin: '0 0 12px 0', fontSize: '18px', color: '#38bdf8' }}>Add or Import Comments</h2>
+            <p style={{ margin: '0 0 16px 0', fontSize: '13px', color: '#94a3b8' }}>
+              Paste one or multiple comments below (one per line), or upload a <code>.txt</code> or <code>.csv</code> file.
+              All ingested comments are treated as untrusted text.
+            </p>
+
+            <textarea
+              rows={5}
+              value={pastedText}
+              onChange={(e) => setPastedText(e.target.value)}
+              placeholder="Paste comments here (one per line)..."
+              style={{
+                width: '100%',
+                padding: '10px',
+                backgroundColor: '#0f172a',
+                border: '1px solid #475569',
+                borderRadius: '6px',
+                color: '#f8fafc',
+                fontSize: '13px',
+                marginBottom: '16px',
+                boxSizing: 'border-box'
+              }}
+            />
+
+            <div style={{ marginBottom: '20px' }}>
+              <label style={{ display: 'block', fontSize: '13px', color: '#cbd5e1', marginBottom: '6px' }}>
+                Or import from file (.txt or .csv):
+              </label>
+              <input
+                type="file"
+                accept=".txt,.csv"
+                onChange={handleFileUpload}
+                style={{ fontSize: '13px', color: '#94a3b8' }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                onClick={() => setShowAddModal(false)}
+                style={{
+                  backgroundColor: '#334155',
+                  color: '#cbd5e1',
+                  border: 'none',
+                  padding: '8px 16px',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                  fontSize: '13px'
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleAddPastedComments}
+                disabled={!pastedText.trim()}
+                style={{
+                  backgroundColor: '#2563eb',
+                  color: '#fff',
+                  border: 'none',
+                  padding: '8px 16px',
+                  borderRadius: '6px',
+                  cursor: pastedText.trim() ? 'pointer' : 'not-allowed',
+                  fontSize: '13px',
+                  fontWeight: 600
+                }}
+              >
+                Add to Queue
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Cloud Consent Modal */}
@@ -1152,8 +1343,8 @@ export const App: React.FC = () => {
             bottom: 0,
             backgroundColor: 'rgba(0, 0, 0, 0.75)',
             display: 'flex',
-            alignItems: 'center',
             justifyContent: 'center',
+            alignItems: 'center',
             zIndex: 1000,
             padding: '20px'
           }}
@@ -1163,18 +1354,19 @@ export const App: React.FC = () => {
               backgroundColor: '#1e293b',
               borderRadius: '8px',
               border: '1px solid #475569',
-              maxWidth: '540px',
+              maxWidth: '520px',
               width: '100%',
               padding: '24px',
               boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5)'
             }}
           >
-            <h3 id="consent-title" style={{ margin: '0 0 12px 0', fontSize: '20px', color: '#f8fafc' }}>
+            <h2 id="consent-title" style={{ margin: '0 0 12px 0', fontSize: '20px', color: '#38bdf8' }}>
               Cloud AI Consent & Terms
-            </h3>
-            <p style={{ margin: '0 0 16px 0', fontSize: '14px', color: '#94a3b8', lineHeight: '1.5' }}>
-              MQuen Local runs primarily on-device with Gemma. When on-device inference is unable to process
-              a comment (or when explicitly requested), inference may be routed to Google Cloud AI (gemini-3.5-flash-lite).
+            </h2>
+
+            <p style={{ margin: '0 0 14px 0', fontSize: '14px', lineHeight: '1.5', color: '#cbd5e1' }}>
+              MQuen Local runs strictly on-device by default. Enabling cloud fallback transmits non-Latin or complex
+              text to Google&apos;s Gemini 3.5 Flash Lite via Firebase AI Logic.
             </p>
 
             <div
@@ -1205,6 +1397,7 @@ export const App: React.FC = () => {
                 <button
                   onClick={() => {
                     setHasConsented(false);
+                    localStorage.setItem('mquen_cloud_consent', 'false');
                     setShowConsentModal(false);
                   }}
                   style={{
@@ -1224,6 +1417,7 @@ export const App: React.FC = () => {
                 <button
                   onClick={() => {
                     setHasConsented(true);
+                    localStorage.setItem('mquen_cloud_consent', 'true');
                     setShowConsentModal(false);
                   }}
                   style={{
@@ -1261,6 +1455,5 @@ export const App: React.FC = () => {
       )}
     </div>
   );
-};
-
+}
 export default App;

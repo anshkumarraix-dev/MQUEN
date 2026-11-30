@@ -262,5 +262,66 @@ describe('ModerationQueue', () => {
       // With v2 rule in place, verdict changes to rule_break!
       expect(queue.getComment('t1')?.modelLabel).toBe('rule_break');
     });
+
+    it('relabeling a queued comment does not leave it in running status after inference', async () => {
+      const mockClassifier = vi.fn().mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        return { modelLabel: 'ok', source: 'on_device', latencyMs: 40 };
+      });
+
+      const queue = new ModerationQueue({ classifier: mockClassifier });
+      queue.addComments([createMockComment('rel1', 'Hello world')]);
+
+      // User relabels to 'spam' while in flight or queued
+      queue.relabelHumanDecision('rel1', 'spam');
+
+      // Wait for inference to finish
+      await new Promise((r) => setTimeout(r, 80));
+
+      const item = queue.getComment('rel1')!;
+      expect(item.humanLabel).toBe('spam');
+      expect(item.status).not.toBe('running');
+      expect(item.status).toBe('needs_review');
+    });
+
+    it('explanations do not vanish when approving a comment', async () => {
+      const mockClassifier = vi.fn().mockImplementation(async () => ({
+        modelLabel: 'spam',
+        source: 'on_device',
+        latencyMs: 10
+      }));
+
+      const queue = new ModerationQueue({ classifier: mockClassifier });
+      queue.addComments([createMockComment('exp1', 'Buy cheap meds')]);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Add explanation via updateComment
+      const current = queue.getComment('exp1')!;
+      queue.updateComment({ ...current, explanation: 'Advertising pharmaceutical products' });
+
+      expect(queue.getComment('exp1')?.explanation).toBe('Advertising pharmaceutical products');
+
+      // Now human approves
+      queue.makeHumanDecision('exp1', 'approved');
+
+      const approved = queue.getComment('exp1')!;
+      expect(approved.status).toBe('approved');
+      expect(approved.explanation).toBe('Advertising pharmaceutical products');
+    });
+
+    it('loadComments kicks off processing when not paused', async () => {
+      const mockClassifier = vi.fn().mockImplementation(async () => ({
+        modelLabel: 'ok',
+        source: 'on_device',
+        latencyMs: 10
+      }));
+
+      const queue = new ModerationQueue({ classifier: mockClassifier });
+      queue.loadComments([createMockComment('load1', 'Test comment after page reload')]);
+
+      await new Promise((r) => setTimeout(r, 40));
+      expect(mockClassifier).toHaveBeenCalled();
+      expect(queue.getComment('load1')?.status).toBe('needs_review');
+    });
   });
 });

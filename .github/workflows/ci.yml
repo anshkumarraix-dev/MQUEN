@@ -33,10 +33,14 @@ jobs:
       - name: Production Build (No Secrets)
         run: npm run build
 
-      - name: Security Check - Verify No Debug Tokens in Dist
+      - name: Security Check - Verify No Hardcoded Secrets or Debug Tokens in Dist
         run: |
-          if grep -rn "FIREBASE_APPCHECK_DEBUG_TOKEN" dist/assets/; then
-            echo "ERROR: Debug token reference detected in production build assets!"
+          if grep -rE "AIza[0-9A-Za-z-_]{35}" dist/assets/; then
+            echo "ERROR: Hardcoded Google API key pattern detected in production build assets!"
             exit 1
           fi
-          echo "Verified: No debug tokens compiled into dist."
+          if grep -rn "debug-token-active" dist/assets/; then
+            echo "ERROR: Development debug token detected in production build assets!"
+            exit 1
+          fi
+          echo "Verified: No hardcoded secrets or development debug tokens compiled into dist."

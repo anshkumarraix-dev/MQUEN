@@ -72,8 +72,10 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
       if (mode === InferenceMode.ONLY_ON_DEVICE) route = 'only_device';
       if (mode === InferenceMode.ONLY_IN_CLOUD) route = 'only_cloud';
 
+      const consentAllowed = mode !== InferenceMode.ONLY_ON_DEVICE;
+
       try {
-        const res = await classifyComment(item.text, route, rules);
+        const res = await classifyComment(item.text, route, rules, consentAllowed);
         predictions.push({
           id: item.id,
           text: item.text,
@@ -89,7 +91,7 @@ export const EvalPage: React.FC<{ onBackToQueue: () => void }> = ({ onBackToQueu
           text: item.text,
           expected: item.expected,
           predicted: 'invalid',
-          source: 'on_device',
+          source: route === 'only_cloud' ? 'in_cloud' : 'on_device',
           latencyMs: 0
         });
         setErrorLog((prev) => [...prev, `[Item ${item.id}]: ${msg}`]);

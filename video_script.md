@@ -37,7 +37,7 @@
 - **Presenter**:  
   *"When harder, non-Latin text arrives, MQuen Local falls back to Google's cloud Gemini 3.5 Flash Lite via Firebase AI Logic.*  
   *Cloud consent is strictly opt-in and revocable at any time. And before any text reaches the cloud, our central regex choke point automatically scrubs emails, phone numbers, and handles.*  
-  *To prove accuracy under real browser conditions, we built an in-browser evaluation harness at `/eval`. Evaluating our 60 held-out synthetic test set directly in desktop Chrome, MQuen Local achieved 83.33% accuracy with a 95% Wilson confidence interval and zero runtime errors."*
+  *To prove accuracy under real browser conditions, we built an in-browser evaluation harness at `/eval`. Evaluating our 30 held-out synthetic test comments directly in desktop Chrome, MQuen Local provides full transparency with 95% Wilson confidence intervals, confusion matrix, and zero runtime errors."*
 
 ---
 

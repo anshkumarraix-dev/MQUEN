@@ -8,7 +8,12 @@ export interface InferenceExecutionResult {
   errorCode?: string;
 }
 
-export type ClassifierFn = (comment: Comment, route: Route) => Promise<InferenceExecutionResult>;
+export type ClassifierFn = (
+  comment: Comment,
+  route: Route,
+  hasConsented: boolean,
+  rules: string[]
+) => Promise<InferenceExecutionResult>;
 
 export interface QueueContext {
   isOnline: boolean;
@@ -51,6 +56,10 @@ export class ModerationQueue {
 
   public setClassifier(classifier: ClassifierFn): void {
     this.classifier = classifier;
+  }
+
+  public getContext(): QueueContext {
+    return { ...this.context };
   }
 
   public updateContext(partial: Partial<QueueContext>): void {
@@ -108,6 +117,11 @@ export class ModerationQueue {
       }
     }
     this.notifyQueueChange();
+
+    // Immediately kick off processing on load so queue doesn't stall after page reload
+    if (!this.isPaused) {
+      this.processQueue();
+    }
   }
 
   public addComments(newComments: Comment[]): void {
@@ -116,6 +130,12 @@ export class ModerationQueue {
     }
     this.notifyQueueChange();
     this.processQueue();
+  }
+
+  public updateComment(updated: Comment): void {
+    this.comments.set(updated.id, { ...updated });
+    if (this.onCommentUpdated) this.onCommentUpdated(updated);
+    this.notifyQueueChange();
   }
 
   public getComments(): Comment[] {
@@ -190,7 +210,8 @@ export class ModerationQueue {
     const updated: Comment = {
       ...existing,
       status: decision,
-      humanLabel: humanLabel !== undefined ? humanLabel : existing.humanLabel || (existing.modelLabel !== 'invalid' ? existing.modelLabel : undefined)
+      humanLabel: humanLabel !== undefined ? humanLabel : existing.humanLabel || (existing.modelLabel !== 'invalid' ? existing.modelLabel : undefined),
+      explanation: existing.explanation // Guarantee explanation is never wiped on decision
     };
 
     this.comments.set(id, updated);
@@ -303,21 +324,28 @@ export class ModerationQueue {
         }
       }
 
-      // Check if human decision was made while inference was in flight
+      // Check if human decision or relabel was made while inference was in flight
       const current = this.comments.get(runningItem.id);
       if (current && (current.status === 'approved' || current.status === 'removed' || current.humanLabel !== undefined)) {
-        // Human made a decision: DO NOT overwrite status or humanLabel!
+        // Human made a decision: preserve decision status if approved/removed, or move running -> needs_review!
+        const finalStatus: Status =
+          current.status === 'approved' || current.status === 'removed'
+            ? current.status
+            : (result.errorCode ? 'failed' : 'needs_review');
+
         const merged: Comment = {
           ...current,
+          status: finalStatus,
           modelLabel: result.modelLabel,
           source: result.source,
           latencyMs: result.latencyMs,
-          errorCode: result.errorCode
+          errorCode: result.errorCode,
+          explanation: current.explanation || runningItem.explanation
         };
         this.comments.set(merged.id, merged);
         if (this.onCommentUpdated) this.onCommentUpdated(merged);
       } else {
-        // Standard transition to needs_review
+        // Standard transition to needs_review or failed
         const finalStatus: Status = result.errorCode ? 'failed' : 'needs_review';
         const finished: Comment = {
           ...runningItem,
@@ -325,19 +353,28 @@ export class ModerationQueue {
           modelLabel: result.modelLabel,
           source: result.source,
           latencyMs: result.latencyMs,
-          errorCode: result.errorCode
+          errorCode: result.errorCode,
+          explanation: current?.explanation || runningItem.explanation
         };
         this.comments.set(finished.id, finished);
         if (this.onCommentUpdated) this.onCommentUpdated(finished);
       }
     } catch (err: unknown) {
       const current = this.comments.get(runningItem.id);
-      if (current && current.status === 'running') {
+      if (current) {
         const errorMsg = err instanceof Error ? err.message : String(err);
+        const finalStatus: Status =
+          current.status === 'approved' || current.status === 'removed'
+            ? current.status
+            : 'failed';
+
         const failed: Comment = {
           ...runningItem,
-          status: 'failed',
-          errorCode: errorMsg.includes('timeout') ? 'timeout' : 'unknown'
+          status: finalStatus,
+          source: route === 'only_cloud' ? 'in_cloud' : 'on_device',
+          latencyMs: 0,
+          errorCode: errorMsg,
+          explanation: current.explanation
         };
         this.comments.set(failed.id, failed);
         if (this.onCommentUpdated) this.onCommentUpdated(failed);
@@ -373,7 +410,7 @@ export class ModerationQueue {
         }
       }, this.processingTimeoutMs);
 
-      this.classifier!(comment, route)
+      this.classifier!(comment, route, this.context.hasConsented, this.context.rules)
         .then((res) => {
           if (!isSettled) {
             isSettled = true;

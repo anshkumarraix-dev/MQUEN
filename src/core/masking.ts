@@ -9,8 +9,10 @@ export function maskCloudPayload(text: string): string {
   // Email regex
   const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
-  // Phone regex: matches US and international numeric phone formats
-  const phoneRegex = /(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,4}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}\b/g;
+  // Phone regex: matches international numbers (e.g. +91 98765 43210, +1 555-123-4567),
+  // grouped 10-digit formats (98765 43210, 123-456-7890, (123) 456-7890),
+  // and continuous 10-12 digit phone numbers, avoiding 4-digit years or standalone small numbers.
+  const phoneRegex = /(?:(?:\+|00)\d{1,4}[-.\s]*)?(?:\(?\d{2,5}\)?[-.\s]*)?\d{3,5}[-.\s]*\d{3,5}(?:[-.\s]*\d{1,4})?\b/g;
 
   // @handle regex
   const handleRegex = /@[a-zA-Z0-9_]{1,30}\b/g;

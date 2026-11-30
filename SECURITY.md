@@ -8,7 +8,7 @@ This document details the security posture, defensive engineering principles, an
 
 - **No Secrets in Version Control**: All API keys, project IDs, and site credentials reside exclusively in `.env.local`, which is strictly excluded from Git tracking via `.gitignore`.
 - **Debug Token Isolation**: Firebase App Check debug tokens are guarded by `if (import.meta.env.DEV)`. During production build (`npm run build`), Vite's Dead Code Elimination (DCE) tree-shakes debug token references entirely out of the compiled bundle.
-- **Automated CI Verification**: Our GitHub Actions pipeline ([.github/workflows/ci.yml](file:///c:/Users/Lenovo/Downloads/MQUEN/.github/workflows/ci.yml)) automatically runs grep assertions on `dist/assets/*.js` to ensure zero debug tokens or secret strings are compiled into production releases.
+- **Automated CI Verification**: Our GitHub Actions pipeline ([.github/workflows/ci.yml](.github/workflows/ci.yml)) automatically runs grep assertions on `dist/assets/*.js` to ensure zero debug tokens or secret strings are compiled into production releases.
 
 ---
 

@@ -38,6 +38,14 @@ export function getOrInitFirebase(): FirebaseApp {
   return cachedApp;
 }
 
+/**
+ * Checks whether the browser has the Prompt API / LanguageModel capability on-device.
+ */
+export function hasLocalLanguageModelSupport(): boolean {
+  if (typeof window === 'undefined') return false;
+  return 'LanguageModel' in window || ('ai' in window && typeof (window as unknown as { ai?: { languageModel?: unknown } }).ai?.languageModel !== 'undefined');
+}
+
 export function routeToInferenceMode(route: Route): InferenceMode {
   switch (route) {
     case 'only_cloud':
@@ -93,21 +101,39 @@ export interface ModerationClassificationResult {
 
 /**
  * Classifies a comment using hybrid inference.
- * Cloud-bound payloads are strictly passed through the PII masking choke point.
+ * STRICT PRIVACY GUARANTEE: If hasConsented is false, cloud inference is completely blocked.
+ * If the browser lacks local model support and consent is false, throws a clean device_unavailable error.
+ * All cloud-capable text is passed through the PII masking choke point.
  */
 export async function classifyComment(
   commentText: string,
   route: Route = 'prefer_device',
-  rules: string[] = []
+  rules: string[] = [],
+  hasConsented: boolean = false
 ): Promise<ModerationClassificationResult> {
-  const mode = routeToInferenceMode(route);
+  const hasLocal = hasLocalLanguageModelSupport();
 
-  // If payload could go to cloud, apply PII masking choke point
-  const isCloudCapable = mode === InferenceMode.ONLY_IN_CLOUD || mode === InferenceMode.PREFER_ON_DEVICE;
-  const processedText = isCloudCapable ? maskCloudPayload(commentText) : commentText;
-  const processedRules = isCloudCapable ? rules.map(maskCloudPayload) : rules;
+  // Guardrail 1: If cloud consent is OFF and route demands cloud, abort immediately
+  if (!hasConsented && route === 'only_cloud') {
+    throw new Error('device_unavailable: Cloud consent is off. Cloud inference is disallowed.');
+  }
 
-  const model = getModerationModel(mode, processedRules);
+  // Guardrail 2: If cloud consent is OFF and browser has no on-device model support,
+  // abort immediately. Calling Firebase AI would silently fall back to cloud!
+  if (!hasConsented && !hasLocal) {
+    throw new Error('device_unavailable: On-device LanguageModel is not supported in this browser, and Cloud Consent is off.');
+  }
+
+  // Determine inference mode
+  const effectiveMode = !hasConsented
+    ? InferenceMode.ONLY_ON_DEVICE
+    : routeToInferenceMode(route);
+
+  // Apply PII masking choke point to protect privacy
+  const processedText = maskCloudPayload(commentText);
+  const processedRules = rules.map(maskCloudPayload);
+
+  const model = getModerationModel(effectiveMode, processedRules);
   const prompt = buildClassificationPrompt(processedText, processedRules);
 
   const startTime = performance.now();
@@ -121,6 +147,11 @@ export async function classifyComment(
   const rawSource = response.inferenceSource;
   const isDeviceSource = rawSource === InferenceSource.ON_DEVICE;
   const isCloudSource = rawSource === InferenceSource.IN_CLOUD;
+
+  // Guardrail 3: Strict verification that no cloud inference occurred if consent is off
+  if (!hasConsented && isCloudSource) {
+    throw new Error('device_unavailable: Cloud inference occurred while Cloud Consent was off.');
+  }
 
   const source: Source = isDeviceSource ? 'on_device' : 'in_cloud';
 
@@ -136,25 +167,38 @@ export async function classifyComment(
 
 /**
  * Generates an on-demand explanation under 25 words.
- * Section 7: "Explain: under 25 words, on click only."
+ * Strictly checks consent: if consent is off and no on-device model exists, does not call cloud.
  */
 export async function explainComment(
   commentText: string,
   label: ModelLabel | string,
   rules: string[] = [],
-  route: Route = 'prefer_device'
+  route: Route = 'prefer_device',
+  hasConsented: boolean = false
 ): Promise<{ sentence: string; source: Source; latencyMs: number }> {
-  const mode = routeToInferenceMode(route);
-  const isCloudCapable = mode === InferenceMode.ONLY_IN_CLOUD || mode === InferenceMode.PREFER_ON_DEVICE;
-  const processedText = isCloudCapable ? maskCloudPayload(commentText) : commentText;
-  const processedRules = isCloudCapable ? rules.map(maskCloudPayload) : rules;
+  const hasLocal = hasLocalLanguageModelSupport();
+
+  if (!hasConsented && !hasLocal) {
+    return {
+      sentence: 'Explanation unavailable: on-device model not supported and cloud consent is off.',
+      source: 'on_device',
+      latencyMs: 0
+    };
+  }
+
+  const effectiveMode = !hasConsented
+    ? InferenceMode.ONLY_ON_DEVICE
+    : routeToInferenceMode(route);
+
+  const processedText = maskCloudPayload(commentText);
+  const processedRules = rules.map(maskCloudPayload);
 
   const app = getOrInitFirebase();
   const ai = getAI(app, { backend: new GoogleAIBackend() });
   const systemPrompt = buildSystemPrompt(processedRules);
 
   const model = getGenerativeModel(ai, {
-    mode,
+    mode: effectiveMode,
     inCloudParams: {
       model: 'gemini-3.5-flash-lite',
       systemInstruction: systemPrompt
@@ -176,9 +220,13 @@ export async function explainComment(
   const response = result.response;
   const rawText = response.text().trim();
   const isDevice = response.inferenceSource === InferenceSource.ON_DEVICE;
+
+  if (!hasConsented && !isDevice) {
+    throw new Error('Cloud consent violation: Explanation ran in cloud with consent off.');
+  }
+
   const source: Source = isDevice ? 'on_device' : 'in_cloud';
 
-  // Ensure explanation is concise (under 25 words)
   const words = rawText.split(/\s+/);
   const sentence = words.length > 25 ? words.slice(0, 25).join(' ') + '...' : rawText;
 
@@ -189,10 +237,20 @@ export async function explainComment(
   };
 }
 
+/**
+ * Initializes on-device model after explicit user interaction.
+ * Verifies browser capability first, failing clearly if unsupported.
+ */
 export async function initializeOnDeviceModel(
   onProgress?: (progressValue: number) => void
 ): Promise<void> {
-  const model = getModerationModel(InferenceMode.PREFER_ON_DEVICE);
+  if (!hasLocalLanguageModelSupport()) {
+    throw new Error(
+      'Local LanguageModel API is not supported in this browser. Please use Chrome 158+ with chrome://flags/#gemma4-for-built-in-ai and #prompt-api-for-gemini-nano enabled.'
+    );
+  }
+
+  const model = getModerationModel(InferenceMode.ONLY_ON_DEVICE);
   await model.initializeDeviceModel((val: number) => {
     if (onProgress) {
       onProgress(val);
