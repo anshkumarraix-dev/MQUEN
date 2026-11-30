@@ -187,6 +187,13 @@ export class ModerationQueue {
     return this.isPaused;
   }
 
+  /**
+   * Returns whether the queue is currently executing inference.
+   */
+  public isBusy(): boolean {
+    return this.isProcessing;
+  }
+
   public retryFailed(): void {
     let updated = false;
     for (const [id, comment] of this.comments.entries()) {

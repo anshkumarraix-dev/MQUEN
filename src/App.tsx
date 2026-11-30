@@ -15,6 +15,7 @@ import { APP_ERRORS, mapErrorToAppError, AppErrorCode } from './core/errors';
 import { EvalPage } from './EvalPage';
 import { TactileButton } from './components/TactileButton';
 import { AccessibleModal } from './components/AccessibleModal';
+import { RuleRehearsalModal } from './components/RuleRehearsalModal';
 import { ToastBanner, ToastItem } from './components/ToastBanner';
 import {
   IconAlert,
@@ -104,6 +105,7 @@ export function App() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [showRehearsalModal, setShowRehearsalModal] = useState(false);
   const [pastedText, setPastedText] = useState('');
   const [toast, setToast] = useState<ToastItem | null>(null);
 
@@ -528,6 +530,17 @@ export function App() {
     localStorage.setItem('mquen_rules_version', String(newVersion));
     queueRef.current?.updateContext({ rules: updated, rulesVersion: newVersion });
     setShowRulesOffer(true);
+  };
+
+  const handleApplyRehearsedRules = (newRules: string[]) => {
+    const newVersion = rulesVersion + 1;
+    setRules(newRules);
+    setRulesVersion(newVersion);
+    localStorage.setItem('mquen_rules', JSON.stringify(newRules));
+    localStorage.setItem('mquen_rules_version', String(newVersion));
+    queueRef.current?.updateContext({ rules: newRules, rulesVersion: newVersion });
+    setShowRulesOffer(true);
+    showToast('success', `Applied rehearsed rules (v${newVersion}).`);
   };
 
   const handleReRunUnreviewed = () => {
@@ -1106,6 +1119,19 @@ export function App() {
                         </TactileButton>
                       </div>
                     )}
+
+                    <div style={{ marginTop: '12px', display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <TactileButton
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setShowRehearsalModal(true)}
+                        disabled={!isRulesPanelOpen}
+                        title="Replay draft rules against your past moderation decisions on-device"
+                      >
+                        <IconRules size={14} />
+                        <span>Rehearse a Rule</span>
+                      </TactileButton>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1769,6 +1795,18 @@ export function App() {
           </li>
         </ul>
       </AccessibleModal>
+
+      {/* Rule Rehearsal Modal */}
+      <RuleRehearsalModal
+        isOpen={showRehearsalModal}
+        onClose={() => setShowRehearsalModal(false)}
+        comments={comments}
+        currentRules={rules}
+        currentRulesVersion={rulesVersion}
+        hasLocalSupport={hasLocalSupport}
+        queue={queueRef.current}
+        onApplyRules={handleApplyRehearsedRules}
+      />
     </div>
   );
 }
