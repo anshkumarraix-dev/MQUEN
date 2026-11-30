@@ -8,6 +8,8 @@
 export type AppErrorCode =
   | 'config_missing'
   | 'app_check_failed'
+  | 'cloud_config'
+  | 'cloud_unavailable'
   | 'device_unavailable'
   | 'model_downloading'
   | 'unsupported_language'
@@ -34,6 +36,16 @@ export const APP_ERRORS: Record<AppErrorCode, AppErrorDetails> = {
     code: 'app_check_failed',
     message: 'Firebase App Check attestation failed.',
     nextStep: 'Verify domain registration or debug token in the Firebase Console under App Check.'
+  },
+  cloud_config: {
+    code: 'cloud_config',
+    message: 'Firebase Vertex AI API is not enabled or API key restrictions block inference.',
+    nextStep: 'Enable Vertex AI in Firebase Console (firebasevertexai.googleapis.com) and review Google Cloud API key restrictions.'
+  },
+  cloud_unavailable: {
+    code: 'cloud_unavailable',
+    message: 'Google Cloud Gemini service is temporarily unavailable (HTTP 503).',
+    nextStep: 'Wait a moment and retry, or use on-device local moderation.'
   },
   device_unavailable: {
     code: 'device_unavailable',
@@ -96,16 +108,35 @@ export function mapErrorToAppError(error: unknown): AppErrorDetails {
   if (msg.includes('config_missing') || msg.includes('missing api key') || msg.includes('missing project id')) {
     return APP_ERRORS.config_missing;
   }
-  if (msg.includes('app_check') || msg.includes('appcheck') || msg.includes('attestation') || msg.includes('403')) {
+  if (msg.includes('app_check') || msg.includes('appcheck') || msg.includes('attestation')) {
     return APP_ERRORS.app_check_failed;
+  }
+  if (
+    msg.includes('api_not_enabled') ||
+    msg.includes('api not enabled') ||
+    msg.includes('key restriction') ||
+    msg.includes('permission_denied') ||
+    msg.includes('permission denied') ||
+    msg.includes('cloud_config') ||
+    msg.includes('403')
+  ) {
+    return APP_ERRORS.cloud_config;
+  }
+  if (
+    msg.includes('503') ||
+    msg.includes('service unavailable') ||
+    msg.includes('cloud_unavailable') ||
+    (msg.includes('unavailable') && (msg.includes('cloud') || msg.includes('gemini')))
+  ) {
+    return APP_ERRORS.cloud_unavailable;
   }
   if (
     msg.includes('device_unavailable') ||
     msg.includes('languagemodel') ||
     msg.includes('not available in this browser') ||
-    msg.includes('api_not_enabled') ||
-    msg.includes('unavailable') ||
-    msg.includes('only_on_device')
+    msg.includes('only_on_device') ||
+    msg.includes('prompt api') ||
+    msg.includes('unavailable')
   ) {
     return APP_ERRORS.device_unavailable;
   }
